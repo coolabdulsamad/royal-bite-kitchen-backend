@@ -1,0 +1,1 @@
+ALTER TABLE `orders` MODIFY COLUMN `source` enum('pos','glovo','chowdeck','web','whatsapp') NOT NULL DEFAULT 'pos';

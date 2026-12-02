@@ -618,10 +618,11 @@ export const orders = mysqlTable(
     cancelReason: varchar("cancel_reason", { length: 255 }),
     // --------------------------------------------------- delivery partner
     /** Where this order came from. "pos" = taken on a till. */
-    source: mysqlEnum("source", ["pos", "glovo", "chowdeck"])
+    source: mysqlEnum("source", ["pos", "glovo", "chowdeck", "web", "whatsapp"])
       .notNull()
       .default("pos"),
-    /** Partner's own order id — unique per source, makes webhooks idempotent. */
+    /** Partner's own order id — unique per source, makes webhooks idempotent.
+     *  Web orders store the client idempotency key here (same guarantee). */
     externalId: varchar("external_id", { length: 64 }),
     partnerConnectionId: bigint("partner_connection_id", {
       mode: "number",

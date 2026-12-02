@@ -599,6 +599,8 @@ export const salesRouter = createRouter({
         staffId: z.number().int().positive().optional(),
         status: z.enum(["completed", "returned", "all"]).default("all"),
         method: z.enum(["cash", "bank_pos", "transfer"]).optional(),
+        /** Channel the order came in on (pos / glovo / chowdeck / web / whatsapp). */
+        channel: z.enum(["pos", "glovo", "chowdeck", "web", "whatsapp"]).optional(),
         page: z.number().int().min(0).default(0),
         pageSize: z.number().int().min(1).max(100).default(25),
       }),
@@ -627,6 +629,17 @@ export const salesRouter = createRouter({
               .select({ id: salePayments.saleId })
               .from(salePayments)
               .where(eq(salePayments.method, input.method)),
+          ),
+        );
+      }
+      if (input.channel) {
+        conditions.push(
+          inArray(
+            sales.id,
+            db
+              .select({ id: orders.saleId })
+              .from(orders)
+              .where(eq(orders.source, input.channel)),
           ),
         );
       }

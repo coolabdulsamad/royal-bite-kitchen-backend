@@ -9,6 +9,15 @@ export const SETTING_KEYS = [
   "receipt_show_address",
   "expense_approval_required",
   "expense_approval_threshold_kobo",
+  // ------------------------------------------------- online ordering (v40)
+  "ordering_enabled",
+  "ordering_pickup_enabled",
+  "ordering_delivery_enabled",
+  "ordering_whatsapp_enabled",
+  "ordering_hours",
+  "ordering_min_order_kobo",
+  "ordering_delivery_fee_kobo",
+  "ordering_prep_notice_minutes",
 ] as const;
 
 export type SettingKey = (typeof SETTING_KEYS)[number];
@@ -55,7 +64,64 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   receipt_show_address: "Show address on receipts",
   expense_approval_required: "Expense approvals",
   expense_approval_threshold_kobo: "Approval-free amount",
+  ordering_enabled: "Web ordering",
+  ordering_pickup_enabled: "Pickup orders",
+  ordering_delivery_enabled: "Delivery orders",
+  ordering_whatsapp_enabled: "WhatsApp ordering",
+  ordering_hours: "Ordering hours",
+  ordering_min_order_kobo: "Minimum order",
+  ordering_delivery_fee_kobo: "Delivery fee",
+  ordering_prep_notice_minutes: "Preparation notice",
 };
+
+/** Online-ordering configuration (public web shop + WhatsApp channels). */
+export interface OrderingSettings {
+  /** Master switch — when false the public catalog/order API refuses. */
+  enabled: boolean;
+  pickupEnabled: boolean;
+  deliveryEnabled: boolean;
+  whatsappEnabled: boolean;
+  /** Free-text service window shown to customers, e.g. "09:00 – 21:00". */
+  hours: string;
+  minOrderKobo: number;
+  deliveryFeeKobo: number;
+  /** How far ahead of pickup the kitchen wants orders, in minutes. */
+  prepNoticeMinutes: number;
+}
+
+export const DEFAULT_ORDERING_SETTINGS: OrderingSettings = {
+  enabled: false,
+  pickupEnabled: true,
+  deliveryEnabled: false,
+  whatsappEnabled: false,
+  hours: "",
+  minOrderKobo: 0,
+  deliveryFeeKobo: 0,
+  prepNoticeMinutes: 20,
+};
+
+/** Parse the online-ordering settings out of raw settings rows. */
+export function toOrderingSettings(
+  rows: { key: string; value: string }[],
+): OrderingSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const kobo = (key: string, fallback: number) => {
+    const rawStr = map.get(key);
+    if (rawStr == null || rawStr === "") return fallback;
+    const raw = Number(rawStr);
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : fallback;
+  };
+  return {
+    enabled: map.get("ordering_enabled") === "true",
+    pickupEnabled: map.get("ordering_pickup_enabled") !== "false",
+    deliveryEnabled: map.get("ordering_delivery_enabled") === "true",
+    whatsappEnabled: map.get("ordering_whatsapp_enabled") === "true",
+    hours: (map.get("ordering_hours") ?? "").slice(0, 60),
+    minOrderKobo: kobo("ordering_min_order_kobo", 0),
+    deliveryFeeKobo: kobo("ordering_delivery_fee_kobo", 0),
+    prepNoticeMinutes: Math.min(240, kobo("ordering_prep_notice_minutes", 20)),
+  };
+}
 
 /** Parse the expense-approval policy out of raw settings rows. */
 export function toExpenseApprovalPolicy(

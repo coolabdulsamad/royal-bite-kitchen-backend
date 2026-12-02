@@ -1,5 +1,6 @@
 import { createRouter, publicQuery } from "./middleware";
 import { accountsRouter } from "./routers/accounts";
+import { orderingRouter } from "./routers/ordering";
 import { payrollRouter } from "./routers/payroll";
 import { authRouter } from "./routers/auth";
 import { attendanceRouter } from "./routers/attendance";
@@ -19,6 +20,7 @@ import { settlementsRouter } from "./routers/settlements";
 import { staffRouter } from "./routers/staff";
 import { stockRouter } from "./routers/stock";
 import { terminalsRouter } from "./routers/terminals";
+import { webshopRouter } from "./routers/webshop";
 
 export const appRouter = createRouter({
   ping: publicQuery.query(() => ({ ok: true, ts: Date.now() })),
@@ -42,6 +44,8 @@ export const appRouter = createRouter({
   settings: settingsRouter,
   customers: customersRouter,
   stock: stockRouter,
+  ordering: orderingRouter,
+  webshop: webshopRouter,
 });
 
 export type AppRouter = typeof appRouter;

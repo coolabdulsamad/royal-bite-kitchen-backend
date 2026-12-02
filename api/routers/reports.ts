@@ -30,6 +30,8 @@ const rangeInput = z.object({
 const salesFilterInput = rangeInput.extend({
   staffId: z.number().int().positive().nullish(),
   method: z.enum(["cash", "bank_pos", "transfer"]).nullish(),
+  /** Order channel: pos / glovo / chowdeck / web / whatsapp. */
+  channel: z.enum(["pos", "glovo", "chowdeck", "web", "whatsapp"]).nullish(),
 });
 
 /** [fromStart, toExclusive) using server-local midnights (app convention). */
@@ -61,12 +63,18 @@ function salesFiltered(
   toEnd: Date,
   staffId?: number | null,
   method?: "cash" | "bank_pos" | "transfer" | null,
+  channel?: "pos" | "glovo" | "chowdeck" | "web" | "whatsapp" | null,
 ) {
   const conds = [salesInRange(fromStart, toEnd)];
   if (staffId) conds.push(eq(sales.staffId, staffId));
   if (method) {
     conds.push(
       sql`exists (select 1 from sale_payments sp where sp.sale_id = ${sales.id} and sp.method = ${method})`,
+    );
+  }
+  if (channel) {
+    conds.push(
+      sql`exists (select 1 from orders o where o.sale_id = ${sales.id} and o.source = ${channel})`,
     );
   }
   return and(...conds);
@@ -80,7 +88,7 @@ export const reportsRouter = createRouter({
   overview: permProcedure("reports", "view").input(salesFilterInput).query(async ({ input }) => {
     const db = getDb();
     const { fromStart, toEnd } = rangeBounds(input);
-    const filtered = salesFiltered(fromStart, toEnd, input.staffId, input.method);
+    const filtered = salesFiltered(fromStart, toEnd, input.staffId, input.method, input.channel);
 
     const [saleRow] = await db
       .select({
@@ -146,7 +154,7 @@ export const reportsRouter = createRouter({
         salesCount: sql<number>`count(*)`,
       })
       .from(sales)
-      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method))
+      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method, input.channel))
       .groupBy(sql`day`)
       .orderBy(sql`day`);
     return {
@@ -171,7 +179,7 @@ export const reportsRouter = createRouter({
         })
         .from(saleItems)
         .innerJoin(sales, eq(sales.id, saleItems.saleId))
-        .where(salesFiltered(fromStart, toEnd, input.staffId, input.method))
+        .where(salesFiltered(fromStart, toEnd, input.staffId, input.method, input.channel))
         .groupBy(saleItems.itemName)
         .orderBy(desc(sql`sum(${saleItems.lineTotalKobo})`))
         .limit(input.limit);
@@ -195,7 +203,7 @@ export const reportsRouter = createRouter({
       })
       .from(salePayments)
       .innerJoin(sales, eq(sales.id, salePayments.saleId))
-      .where(salesFiltered(fromStart, toEnd, input.staffId, null))
+      .where(salesFiltered(fromStart, toEnd, input.staffId, null, input.channel))
       .groupBy(salePayments.method)
       .orderBy(desc(sql`sum(${salePayments.amountKobo})`));
     return {
@@ -220,7 +228,7 @@ export const reportsRouter = createRouter({
       .innerJoin(sales, eq(sales.id, saleItems.saleId))
       .innerJoin(menuItems, eq(menuItems.id, saleItems.itemId))
       .innerJoin(categories, eq(categories.id, menuItems.categoryId))
-      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method))
+      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method, input.channel))
       .groupBy(categories.name)
       .orderBy(desc(sql`sum(${saleItems.lineTotalKobo})`));
     return {
@@ -244,7 +252,7 @@ export const reportsRouter = createRouter({
       })
       .from(sales)
       .innerJoin(users, eq(users.id, sales.staffId))
-      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method))
+      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method, input.channel))
       .groupBy(users.id, users.name, users.staffCode)
       .orderBy(desc(sql`sum(${sales.totalKobo})`));
     return {
@@ -268,7 +276,7 @@ export const reportsRouter = createRouter({
         revenueKobo: sql<number>`coalesce(sum(${sales.totalKobo}), 0)`,
       })
       .from(sales)
-      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method))
+      .where(salesFiltered(fromStart, toEnd, input.staffId, input.method, input.channel))
       .groupBy(sql`hour`)
       .orderBy(sql`hour`);
     return {

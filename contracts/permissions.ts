@@ -43,6 +43,7 @@ export const PERMISSION_DOMAINS: PermissionDomain[] = [
   { key: "settings", label: "Settings", description: "Restaurant profile and receipt layout", hasView: true, hasManage: true },
   { key: "attendanceTeam", label: "Team attendance", description: "Everyone's clock-in/out records", hasView: true, hasManage: false },
   { key: "partners", label: "Delivery partners", description: "Glovo/Chowdeck connections and webhook tokens", hasView: true, hasManage: true },
+  { key: "ordering", label: "Online ordering", description: "Web shop / WhatsApp ordering settings and channels", hasView: true, hasManage: true },
   /** Meta-domain: editing this matrix. Hardcoded admin+ — not overridable. */
   { key: "permissions", label: "Permission matrix", description: "Edit what each role can do (this page)", hasView: false, hasManage: true },
 ];
@@ -85,6 +86,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, PermissionMap> = {
     activity: V,
     attendanceTeam: V,
     stock: V,
+    ordering: V,
   },
   auditor: {
     orders: V,
@@ -104,6 +106,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, PermissionMap> = {
     attendanceTeam: V,
     partners: V,
     staff: V,
+    ordering: V,
   },
   manager: {
     pos: M,
@@ -123,6 +126,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, PermissionMap> = {
     activity: V,
     attendanceTeam: V,
     partners: M,
+    ordering: V,
   },
   admin: {
     pos: M,
@@ -146,6 +150,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, PermissionMap> = {
     partners: M,
     permissions: M,
     expenseApprovals: M,
+    ordering: M,
   },
   superadmin: {
     pos: M,
@@ -169,6 +174,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, PermissionMap> = {
     partners: M,
     permissions: M,
     expenseApprovals: M,
+    ordering: M,
   },
 };
 
