@@ -162,6 +162,13 @@
       "when": 1796169600000,
       "tag": "0022_customer_otps",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "5",
+      "when": 1796256000000,
+      "tag": "0023_paystack_payments",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import { createRouter, publicQuery } from "../middleware";
 import { customerProcedure, maybeCustomerProcedure } from "../auth/guards";
 import { signCustomerToken } from "../auth/jwt";
@@ -15,16 +16,26 @@ import {
   modifierOptions,
   orderItems,
   orders,
+  paymentIntents,
   settings,
 } from "@db/schema";
 import {
+  paystackIsLive,
   toBusinessSettings,
   toOrderingSettings,
+  toPaystackSettings,
   toSmsSettings,
 } from "@contracts/settings";
 import { overLimit } from "../lib/ratelimit";
 import { priceOrderLines } from "../pricing";
 import { generateOtpCode, hashOtpCode, sendTermiiSms } from "../lib/sms";
+import {
+  PAY_INTENT_TTL_MS,
+  onlineStoreUserId,
+  settlePaymentIntent,
+} from "../lib/payments";
+import { initializeTransaction, verifyTransaction } from "../lib/paystack";
+import { logEvent } from "../audit";
 import { log } from "../lib/logger";
 
 /**
@@ -90,6 +101,7 @@ export const webshopRouter = createRouter({
       .from(settings);
     const business = toBusinessSettings(rows);
     const ordering = toOrderingSettings(rows);
+    const paystack = toPaystackSettings(rows);
 
     const base = {
       enabled: ordering.enabled,
@@ -103,6 +115,11 @@ export const webshopRouter = createRouter({
       deliveryFeeKobo: ordering.deliveryFeeKobo,
       minOrderKobo: ordering.minOrderKobo,
       prepNoticeMinutes: ordering.prepNoticeMinutes,
+      // Only the PUBLIC key is ever exposed — the secret never leaves the API.
+      payments: {
+        online: paystack.enabled,
+        publicKey: paystack.publicKey,
+      },
     };
     if (!ordering.enabled) {
       return { ...base, categories: [] as const };
@@ -370,6 +387,8 @@ export const webshopRouter = createRouter({
         placedAt: order.createdAt.toISOString(),
         updatedAt: order.updatedAt.toISOString(),
         totalKobo: order.totalKobo,
+        /** True once an online payment settled the bill (saleId linked). */
+        paid: order.saleId !== null,
         prepNoticeMinutes: ordering.prepNoticeMinutes,
         businessName: business.businessName,
         businessPhone: business.businessPhone,
@@ -683,7 +702,12 @@ export const webshopRouter = createRouter({
       const itemRows = await db
         .select({ id: menuItems.id, imageUrl: menuItems.imageUrl })
         .from(menuItems)
-        .where(inArray(menuItems.id, lines.map((l) => l.itemId)));
+        .where(
+          inArray(
+            menuItems.id,
+            lines.map((l) => l.itemId).filter((id): id is number => id !== null),
+          ),
+        );
       const imageByItem = new Map(itemRows.map((i) => [i.id, i.imageUrl]));
 
       const available: {
@@ -707,6 +731,11 @@ export const webshopRouter = createRouter({
         const optionIds = line.modifiersJson
           ? (JSON.parse(line.modifiersJson) as { optionId: number }[]).map((m) => m.optionId)
           : [];
+        // Partner-imported lines can have no menu link at all (itemId null).
+        if (line.itemId === null) {
+          unavailable.push({ name: line.itemName, reason: "No longer on the menu" });
+          continue;
+        }
         try {
           const { pricedLines } = await priceOrderLines(db, [
             { itemId: line.itemId, quantity: line.quantity, optionIds },
@@ -769,5 +798,432 @@ export const webshopRouter = createRouter({
         .where(eq(customers.id, ctx.customer.sub))
         .limit(1);
       return { ok: true as const, name: customer?.name ?? "" };
+    }),
+
+  // ──────────────────────────────────────────────────────────────────
+  // Phase 4 — online payments (Paystack). The intent freezes the
+  // server-priced cart BEFORE the customer is sent to pay; the order only
+  // exists once the money is confirmed (settlePaymentIntent), so an unpaid
+  // checkout never reaches the kitchen board.
+  // ──────────────────────────────────────────────────────────────────
+
+  /**
+   * Start an online payment for the current cart. Prices the basket against
+   * the live menu (client prices are never trusted), freezes the quote in a
+   * payment intent (30 min TTL), then either returns a Paystack
+   * authorization URL (live key configured) or answers mode:"dev" so the
+   * shop can show its built-in simulator (mirrors the OTP devCode pattern).
+   *
+   * Idempotent per checkout session: the same idempotencyKey reuses the open
+   * intent instead of starting a second Paystack transaction.
+   */
+  initPayment: maybeCustomerProcedure
+    .input(
+      z.object({
+        idempotencyKey: z.string().trim().min(8).max(64),
+        customerName: z.string().trim().min(2).max(120),
+        customerPhone: z.string().trim().min(7).max(40),
+        notes: z.string().trim().max(500).optional(),
+        items: z.array(cartLineSchema).min(1).max(100),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (overLimit("initPayment", ctx.req, 20, 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many attempts — please wait a moment",
+        });
+      }
+      const db = getDb();
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const ordering = toOrderingSettings(rows);
+      if (!ordering.enabled || !ordering.pickupEnabled) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Online ordering is currently closed",
+        });
+      }
+      const paystack = toPaystackSettings(rows);
+      if (!paystack.enabled) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Online payment is not available — please pay at pickup",
+        });
+      }
+      const live = paystackIsLive(paystack);
+      const mode = live ? ("live" as const) : ("dev" as const);
+
+      // Same identity rule as placeOrder: a signed-in customer's token wins.
+      const phone = ctx.customer
+        ? ctx.customer.phone
+        : normalizePhone(input.customerPhone);
+      if (phone.length < 7 || phone.length > 15) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Please enter a valid phone number",
+        });
+      }
+
+      const { pricedLines, subtotalKobo } = await priceOrderLines(db, input.items);
+      if (ordering.minOrderKobo > 0 && subtotalKobo < ordering.minOrderKobo) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Minimum order is ₦${(ordering.minOrderKobo / 100).toLocaleString("en-NG")}`,
+        });
+      }
+      const linesJson = JSON.stringify(pricedLines);
+
+      const [existing] = await db
+        .select()
+        .from(paymentIntents)
+        .where(eq(paymentIntents.idempotencyKey, input.idempotencyKey))
+        .limit(1);
+      if (existing) {
+        if (existing.status === "paid") {
+          // Already settled — the confirm page will show the order.
+          return {
+            ok: true as const,
+            mode,
+            status: "paid" as const,
+            reference: existing.reference,
+            amountKobo: existing.amountKobo,
+            authorizationUrl: null,
+          };
+        }
+        if (existing.status !== "pending") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "That checkout is closed — please start a new one",
+          });
+        }
+        if (existing.expiresAt.getTime() > Date.now()) {
+          // A live quote: the cart can't change under a fixed key (the shop
+          // regenerates the key on any cart edit), so a mismatch means the
+          // MENU moved mid-checkout — ask for a fresh review.
+          if (existing.amountKobo !== subtotalKobo) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Menu prices changed — please review your order",
+            });
+          }
+          return {
+            ok: true as const,
+            mode,
+            status: "pending" as const,
+            reference: existing.reference,
+            amountKobo: existing.amountKobo,
+            authorizationUrl: live ? existing.authorizationUrl : null,
+          };
+        }
+        // Expired quote: refresh the row with a NEW reference (never reuse a
+        // reference Paystack may still settle) and a fresh 30-minute window.
+        const reference = `RBKPAY-${String(existing.id).padStart(6, "0")}-${Date.now().toString(36).toUpperCase()}`;
+        if (live) {
+          const origin = new URL(ctx.req.url).origin;
+          let init;
+          try {
+            init = await initializeTransaction(paystack.secretKey, {
+              email: `${phone}@web.royalbitekitchen.ng`,
+              amountKobo: subtotalKobo,
+              reference,
+              callbackUrl: `${origin}/order/pay/confirm`,
+              metadata: { phone, customerName: input.customerName },
+            });
+          } catch (err) {
+            log.warn("paystack re-init failed", { reference, err: String(err) });
+            throw err;
+          }
+          await db
+            .update(paymentIntents)
+            .set({
+              reference,
+              authorizationUrl: init.authorizationUrl,
+              linesJson,
+              amountKobo: subtotalKobo,
+              expiresAt: new Date(Date.now() + PAY_INTENT_TTL_MS),
+            })
+            .where(eq(paymentIntents.id, existing.id));
+          return {
+            ok: true as const,
+            mode,
+            status: "pending" as const,
+            reference,
+            amountKobo: subtotalKobo,
+            authorizationUrl: init.authorizationUrl,
+          };
+        }
+        await db
+          .update(paymentIntents)
+          .set({
+            reference,
+            authorizationUrl: null,
+            linesJson,
+            amountKobo: subtotalKobo,
+            expiresAt: new Date(Date.now() + PAY_INTENT_TTL_MS),
+          })
+          .where(eq(paymentIntents.id, existing.id));
+        return {
+          ok: true as const,
+          mode,
+          status: "pending" as const,
+          reference,
+          amountKobo: subtotalKobo,
+          authorizationUrl: null,
+        };
+      }
+
+      // Fresh checkout: insert the intent, then derive its reference from
+      // the row id (same PENDING→padded pattern as receipts/order numbers).
+      const [intentRow] = await db
+        .insert(paymentIntents)
+        .values({
+          reference: `TMP-${randomUUID()}`,
+          idempotencyKey: input.idempotencyKey,
+          phone,
+          customerName: input.customerName,
+          notes: input.notes || null,
+          linesJson,
+          amountKobo: subtotalKobo,
+          expiresAt: new Date(Date.now() + PAY_INTENT_TTL_MS),
+        })
+        .$returningId();
+      const reference = `RBKPAY-${String(intentRow.id).padStart(6, "0")}`;
+
+      if (live) {
+        const origin = new URL(ctx.req.url).origin;
+        try {
+          const init = await initializeTransaction(paystack.secretKey, {
+            email: `${phone}@web.royalbitekitchen.ng`,
+            amountKobo: subtotalKobo,
+            reference,
+            callbackUrl: `${origin}/order/pay/confirm`,
+            metadata: { phone, customerName: input.customerName },
+          });
+          await db
+            .update(paymentIntents)
+            .set({ reference, authorizationUrl: init.authorizationUrl })
+            .where(eq(paymentIntents.id, intentRow.id));
+          return {
+            ok: true as const,
+            mode,
+            status: "pending" as const,
+            reference,
+            amountKobo: subtotalKobo,
+            authorizationUrl: init.authorizationUrl,
+          };
+        } catch (err) {
+          // Paystack is down/rejected us: drop the intent so a retry starts
+          // completely fresh instead of reusing a session that may not exist.
+          await db
+            .delete(paymentIntents)
+            .where(eq(paymentIntents.id, intentRow.id));
+          log.warn("paystack init failed", { reference, err: String(err) });
+          throw err;
+        }
+      }
+      await db
+        .update(paymentIntents)
+        .set({ reference })
+        .where(eq(paymentIntents.id, intentRow.id));
+      return {
+        ok: true as const,
+        mode,
+        status: "pending" as const,
+        reference,
+        amountKobo: subtotalKobo,
+        authorizationUrl: null,
+      };
+    }),
+
+  /**
+   * Settle-check a payment after the customer returns from Paystack. In live
+   * mode this verifies server-to-server (the webhook does the same — first
+   * one wins, the other gets duplicate:true). In dev mode it only reports
+   * the intent state; devSimulatePayment is what settles.
+   */
+  confirmPayment: publicQuery
+    .input(z.object({ reference: z.string().trim().min(6).max(64) }))
+    .mutation(async ({ ctx, input }) => {
+      if (overLimit("confirmPayment", ctx.req, 30, 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many attempts — please wait a moment",
+        });
+      }
+      const db = getDb();
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const paystack = toPaystackSettings(rows);
+      if (!paystack.enabled) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Online payment is not available",
+        });
+      }
+      const [intent] = await db
+        .select()
+        .from(paymentIntents)
+        .where(eq(paymentIntents.reference, input.reference))
+        .limit(1);
+      if (!intent) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Unknown payment reference",
+        });
+      }
+      if (intent.status === "paid") {
+        const settled = await settlePaymentIntent(db, intent);
+        return {
+          ok: true as const,
+          status: "paid" as const,
+          orderId: settled.orderId,
+          orderNo: settled.orderNo,
+          receiptNo: settled.receiptNo,
+          totalKobo: intent.amountKobo,
+        };
+      }
+      if (intent.status !== "pending") {
+        return { ok: true as const, status: intent.status, totalKobo: intent.amountKobo };
+      }
+      if (!paystackIsLive(paystack)) {
+        return { ok: true as const, status: "pending" as const, totalKobo: intent.amountKobo };
+      }
+
+      const v = await verifyTransaction(paystack.secretKey, intent.reference);
+      if (v.status !== "success") {
+        if (v.status === "failed") {
+          await db
+            .update(paymentIntents)
+            .set({ status: "failed" })
+            .where(eq(paymentIntents.id, intent.id));
+        }
+        return { ok: true as const, status: "pending" as const, totalKobo: intent.amountKobo };
+      }
+      if (v.amountKobo !== intent.amountKobo) {
+        await db
+          .update(paymentIntents)
+          .set({ status: "failed" })
+          .where(eq(paymentIntents.id, intent.id));
+        void logEvent(db, {
+          actor: { sub: await onlineStoreUserId(db), name: "Online Store" },
+          action: "payment.amount_mismatch",
+          entityType: "payment_intent",
+          entityId: intent.id,
+          detail: `${intent.reference} — expected ${intent.amountKobo}k, Paystack says ${v.amountKobo}k — needs a manual refund`,
+        });
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "The paid amount did not match your order — please contact us for a refund",
+        });
+      }
+      const settled = await settlePaymentIntent(db, intent);
+      void logEvent(db, {
+        actor: { sub: await onlineStoreUserId(db), name: "Online Store" },
+        action: "payment.confirmed",
+        entityType: "order",
+        entityId: settled.orderId,
+        detail: `Receipt ${settled.receiptNo} · ₦${(intent.amountKobo / 100).toLocaleString("en-NG")} · Paystack ${intent.reference}`,
+      });
+      return {
+        ok: true as const,
+        status: "paid" as const,
+        orderId: settled.orderId,
+        orderNo: settled.orderNo,
+        receiptNo: settled.receiptNo,
+        totalKobo: intent.amountKobo,
+      };
+    }),
+
+  /**
+   * DEV MODE ONLY (no live Paystack key configured): simulate the provider
+   * callback so the whole payment flow is testable without credentials —
+   * the exact mirror of the OTP devCode pattern. Hard-refuses in live mode.
+   */
+  devSimulatePayment: publicQuery
+    .input(
+      z.object({
+        reference: z.string().trim().min(6).max(64),
+        outcome: z.enum(["success", "failure"]),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (overLimit("devSimulatePayment", ctx.req, 30, 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many attempts — please wait a moment",
+        });
+      }
+      const db = getDb();
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const paystack = toPaystackSettings(rows);
+      if (!paystack.enabled) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Online payment is not available",
+        });
+      }
+      if (paystackIsLive(paystack)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Payment simulation is disabled — a live Paystack key is configured",
+        });
+      }
+      const [intent] = await db
+        .select()
+        .from(paymentIntents)
+        .where(eq(paymentIntents.reference, input.reference))
+        .limit(1);
+      if (!intent) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Unknown payment reference" });
+      }
+      if (intent.status === "paid") {
+        const settled = await settlePaymentIntent(db, intent);
+        return {
+          ok: true as const,
+          status: "paid" as const,
+          orderId: settled.orderId,
+          orderNo: settled.orderNo,
+          receiptNo: settled.receiptNo,
+          totalKobo: intent.amountKobo,
+        };
+      }
+      if (intent.status !== "pending") {
+        return { ok: true as const, status: intent.status, totalKobo: intent.amountKobo };
+      }
+      if (intent.expiresAt.getTime() <= Date.now()) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "This payment session expired — please start a new checkout",
+        });
+      }
+      if (input.outcome === "failure") {
+        await db
+          .update(paymentIntents)
+          .set({ status: "failed" })
+          .where(eq(paymentIntents.id, intent.id));
+        return { ok: true as const, status: "failed" as const, totalKobo: intent.amountKobo };
+      }
+      const settled = await settlePaymentIntent(db, intent);
+      void logEvent(db, {
+        actor: { sub: await onlineStoreUserId(db), name: "Online Store" },
+        action: "payment.confirmed",
+        entityType: "order",
+        entityId: settled.orderId,
+        detail: `Receipt ${settled.receiptNo} · ₦${(intent.amountKobo / 100).toLocaleString("en-NG")} · DEV-simulated ${intent.reference}`,
+      });
+      return {
+        ok: true as const,
+        status: "paid" as const,
+        orderId: settled.orderId,
+        orderNo: settled.orderNo,
+        receiptNo: settled.receiptNo,
+        totalKobo: intent.amountKobo,
+      };
     }),
 });

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, gte, inArray, like, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, like, lte, notInArray, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { permProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
@@ -9,12 +9,15 @@ import {
   customers,
   orderItems,
   orders,
+  paymentIntents,
   saleItems,
   salePayments,
   sales,
+  settings,
   users,
 } from "@db/schema";
 import { nairaToKobo, formatNaira } from "@contracts/money";
+import { paystackIsLive, toPaystackSettings } from "@contracts/settings";
 import { logEvent } from "../audit";
 import { DISCOUNT_LIMIT_PERCENT } from "@contracts/payments";
 import type { OrderStatus } from "@contracts/orders";
@@ -23,6 +26,8 @@ import type { StaffRole } from "@contracts/roles";
 import { priceOrderLines, type ModifierSnapshot } from "../pricing";
 import { orderPaidGuard } from "./orders";
 import { postToLedger } from "../ledger";
+import { refundTransaction } from "../lib/paystack";
+import { log } from "../lib/logger";
 
 /** Marker so the catch block can tell "order already closed" from DB failures. */
 class OrderClosedError extends Error {}
@@ -883,6 +888,81 @@ export const salesRouter = createRouter({
           staffId: ctx.staff.sub,
         })));
       });
+
+      // Online-paid web orders (v43): returning the sale cancels the
+      // still-active kitchen ticket too — a refunded order must not keep
+      // cooking. Dine-in/POS tickets (and already-served orders) are
+      // untouched: returning their sale is a money-only correction.
+      const [linkedOrder] = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.saleId, sale.id))
+        .limit(1);
+      if (
+        linkedOrder &&
+        (linkedOrder.source === "web" || linkedOrder.source === "whatsapp") &&
+        linkedOrder.status !== "served" &&
+        linkedOrder.status !== "completed" &&
+        linkedOrder.status !== "cancelled"
+      ) {
+        await db
+          .update(orders)
+          .set({
+            status: "cancelled",
+            cancelledAt: new Date(),
+            cancelledById: ctx.staff.sub,
+            cancelReason: `Refunded — ${input.reason}`.slice(0, 255),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(orders.id, linkedOrder.id),
+              notInArray(orders.status, ["completed", "cancelled"]),
+            ),
+          );
+      }
+
+      // Paystack refund (v43): the ledger reversal above moves OUR books;
+      // this moves the customer's money. A live-key API failure never blocks
+      // the return — it is logged loudly for manual processing instead.
+      if (sale.clientRef) {
+        const [intent] = await db
+          .select()
+          .from(paymentIntents)
+          .where(eq(paymentIntents.reference, sale.clientRef))
+          .limit(1);
+        if (intent && intent.status === "paid") {
+          await db
+            .update(paymentIntents)
+            .set({ status: "refunded" })
+            .where(eq(paymentIntents.id, intent.id));
+          const settingRows = await db
+            .select({ key: settings.key, value: settings.value })
+            .from(settings);
+          const paystack = toPaystackSettings(settingRows);
+          let refundNote = "no live key — refund the customer manually";
+          if (paystackIsLive(paystack)) {
+            try {
+              await refundTransaction(paystack.secretKey, intent.reference);
+              refundNote = "Paystack refund initiated";
+            } catch (err) {
+              refundNote = "Paystack refund FAILED — process it manually";
+              log.warn("paystack refund failed", {
+                reference: intent.reference,
+                err: String(err),
+              });
+            }
+          }
+          void logEvent(getDb(), {
+            actor: ctx.staff,
+            action: "payment.refund",
+            entityType: "payment_intent",
+            entityId: intent.id,
+            detail: `${intent.reference} — returned with ${sale.receiptNo} — ${refundNote}`,
+          });
+        }
+      }
+
       void logEvent(getDb(), {
         actor: ctx.staff,
         action: "sale.return",

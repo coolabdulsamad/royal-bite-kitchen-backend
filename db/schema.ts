@@ -8,6 +8,7 @@ import {
   mysqlEnum,
   mysqlTable,
   serial,
+  text,
   timestamp,
   uniqueIndex,
   varchar,
@@ -954,3 +955,52 @@ export const customerOtps = mysqlTable(
 );
 
 export type CustomerOtp = typeof customerOtps.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Online payments (v43) — a payment intent is created BEFORE the customer is
+// sent to Paystack and holds the server-priced, frozen cart. The kitchen
+// order + sale are only created once the payment is confirmed (webhook or
+// return-page verify), so the board never sees an unpaid online order.
+// reference == Paystack reference == orders.external_id == sales.client_ref —
+// one id threads the whole flow and makes every retry idempotent.
+// ---------------------------------------------------------------------------
+
+export const paymentIntents = mysqlTable(
+  "payment_intents",
+  {
+    id: serial("id").primaryKey(),
+    /** Our reference, sent to Paystack (e.g. RBKPAY-0000000042). */
+    reference: varchar("reference", { length: 64 }).notNull().unique(),
+    /** Checkout-session key — re-init with the same key reuses this row. */
+    idempotencyKey: varchar("idempotency_key", { length: 64 }).notNull().unique(),
+    /** Normalized digits-only phone (same rule as webshop.normalizePhone). */
+    phone: varchar("phone", { length: 20 }).notNull(),
+    customerName: varchar("customer_name", { length: 120 }).notNull(),
+    notes: varchar("notes", { length: 500 }),
+    /** Frozen priced lines (PricedLine[] JSON) — paid amount must match. */
+    linesJson: text("lines_json").notNull(),
+    amountKobo: int("amount_kobo").notNull(),
+    /** Paystack redirect URL — kept so a retried init reuses the session. */
+    authorizationUrl: varchar("authorization_url", { length: 255 }),
+    status: mysqlEnum("status", ["pending", "paid", "failed", "refunded"])
+      .notNull()
+      .default("pending"),
+    /** Set when the confirmed payment created the kitchen order / sale. */
+    orderId: bigint("order_id", { mode: "number", unsigned: true }).references(
+      () => orders.id,
+    ),
+    saleId: bigint("sale_id", { mode: "number", unsigned: true }).references(
+      () => sales.id,
+    ),
+    paidAt: timestamp("paid_at"),
+    /** Unpaid intents die after 30 minutes — a stale quote is never payable. */
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("payment_intents_status_idx").on(table.status),
+    index("payment_intents_phone_idx").on(table.phone),
+  ],
+);
+
+export type PaymentIntent = typeof paymentIntents.$inferSelect;

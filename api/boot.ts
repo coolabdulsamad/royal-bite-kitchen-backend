@@ -9,6 +9,7 @@ import { log } from "./lib/logger";
 import { handleClientLog } from "./lib/clientlog";
 import { REQUEST_ID_HEADER, runWithRequestId } from "./lib/requestcontext";
 import { partnerWebhooks } from "./routes/partnerWebhooks";
+import { paystackWebhook } from "./routes/paystackWebhook";
 
 const app = new Hono<{ Bindings: HttpBindings }>();
 
@@ -118,12 +119,14 @@ app.post(
   bodyLimit({ maxSize: 64 * 1024, onError: (c) => c.body(null, 413) }),
   handleClientLog,
 );
-// Delivery-partner webhooks (Glovo / Chowdeck) — server-to-server REST,
-// token-authenticated per connection (see routes/partnerWebhooks.ts).
+// Payment + delivery-partner webhooks — server-to-server REST.
+// paystackWebhook is mounted FIRST so its fixed /paystack path wins over
+// partnerWebhooks' /:provider catch-all (Hono matches in mount order).
 app.use(
   "/api/webhooks/*",
   bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.body(null, 413) }),
 );
+app.route("/api/webhooks", paystackWebhook);
 app.route("/api/webhooks", partnerWebhooks);
 app.all("/api/*", (c) => c.json({ error: "Not Found" }, 404));
 

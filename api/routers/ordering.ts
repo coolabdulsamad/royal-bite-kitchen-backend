@@ -1,9 +1,15 @@
 import { z } from "zod";
 import { createRouter } from "../middleware";
-import { permProcedure } from "../auth/guards";
+import { permProcedure, superadminProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
 import { settings } from "@db/schema";
-import { toOrderingSettings, type SettingKey } from "@contracts/settings";
+import {
+  maskSecret,
+  paystackIsLive,
+  toOrderingSettings,
+  toPaystackSettings,
+  type SettingKey,
+} from "@contracts/settings";
 import { formatNaira } from "@contracts/money";
 import { logEvent } from "../audit";
 
@@ -68,5 +74,77 @@ export const orderingRouter = createRouter({
         .select({ key: settings.key, value: settings.value })
         .from(settings);
       return toOrderingSettings(rows);
+    }),
+
+  /**
+   * Online-payment configuration (v43) — SUPERADMIN ONLY. The secret key is
+   * write-only: reads return it masked (last 4), and saving an empty/blank
+   * secret keeps the stored one so the form can be submitted safely.
+   */
+  paymentSettings: superadminProcedure.query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({ key: settings.key, value: settings.value })
+      .from(settings);
+    const paystack = toPaystackSettings(rows);
+    return {
+      enabled: paystack.enabled,
+      publicKey: paystack.publicKey,
+      secretKeyMasked: maskSecret(paystack.secretKey),
+      hasSecret: paystack.secretKey.length > 0,
+      /** Live = a real sk_ key is stored; otherwise the shop runs dev mode. */
+      live: paystackIsLive(paystack),
+    };
+  }),
+
+  updatePayments: superadminProcedure
+    .input(
+      z.object({
+        enabled: z.boolean(),
+        publicKey: z.string().trim().max(120),
+        /** Blank = keep the stored secret (masked form round-trip safe). */
+        secretKey: z.string().trim().max(120).optional().default(""),
+        /** Explicit escape hatch — remove the stored secret (back to dev mode). */
+        clearSecret: z.boolean().optional().default(false),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const pairs: [SettingKey, string][] = [
+        ["paystack_enabled", input.enabled ? "true" : "false"],
+        ["paystack_public_key", input.publicKey],
+      ];
+      const secretChanged = input.secretKey.length > 0;
+      if (input.clearSecret) {
+        pairs.push(["paystack_secret_key", ""]);
+      } else if (secretChanged) {
+        pairs.push(["paystack_secret_key", input.secretKey]);
+      }
+      for (const [key, value] of pairs) {
+        await db
+          .insert(settings)
+          .values({ key, value, updatedById: ctx.staff.sub })
+          .onDuplicateKeyUpdate({ set: { value, updatedById: ctx.staff.sub } });
+      }
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.payments",
+        entityType: "settings",
+        detail:
+          `Online payments ${input.enabled ? "ENABLED" : "disabled"}` +
+          `${secretChanged ? ", secret key updated" : ""}` +
+          `${input.clearSecret ? ", secret key REMOVED" : ""}`,
+      });
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const paystack = toPaystackSettings(rows);
+      return {
+        enabled: paystack.enabled,
+        publicKey: paystack.publicKey,
+        secretKeyMasked: maskSecret(paystack.secretKey),
+        hasSecret: paystack.secretKey.length > 0,
+        live: paystackIsLive(paystack),
+      };
     }),
 });

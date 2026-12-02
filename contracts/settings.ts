@@ -22,6 +22,10 @@ export const SETTING_KEYS = [
   "sms_provider",
   "sms_termii_api_key",
   "sms_sender_id",
+  // ------------------------------------------------- online payments (v43)
+  "paystack_enabled",
+  "paystack_secret_key",
+  "paystack_public_key",
 ] as const;
 
 export type SettingKey = (typeof SETTING_KEYS)[number];
@@ -30,6 +34,10 @@ export type SettingKey = (typeof SETTING_KEYS)[number];
 export const SUPERADMIN_SETTING_KEYS: readonly SettingKey[] = [
   "expense_approval_required",
   "expense_approval_threshold_kobo",
+  // Payment provider credentials — plan §Phase 4: superadmin only, masked.
+  "paystack_enabled",
+  "paystack_secret_key",
+  "paystack_public_key",
 ];
 
 export interface BusinessSettings {
@@ -79,6 +87,9 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   sms_provider: "SMS provider",
   sms_termii_api_key: "Termii API key",
   sms_sender_id: "SMS sender ID",
+  paystack_enabled: "Online card payments",
+  paystack_secret_key: "Paystack secret key",
+  paystack_public_key: "Paystack public key",
 };
 
 /** Online-ordering configuration (public web shop + WhatsApp channels). */
@@ -153,6 +164,45 @@ export function toSmsSettings(rows: { key: string; value: string }[]): SmsSettin
     termiiApiKey: (map.get("sms_termii_api_key") ?? "").trim(),
     senderId: (map.get("sms_sender_id") || DEFAULT_SMS_SETTINGS.senderId).slice(0, 11),
   };
+}
+
+/** Paystack online-payment configuration (v43). */
+export interface PaystackSettings {
+  /** Master switch — the shop only offers "Pay now" when this is on. */
+  enabled: boolean;
+  /** Server-side secret — NEVER leaves the API (masked in admin reads). */
+  secretKey: string;
+  /** Publishable key — safe to expose to the shop for inline checkout. */
+  publicKey: string;
+}
+
+export const DEFAULT_PAYSTACK_SETTINGS: PaystackSettings = {
+  enabled: false,
+  secretKey: "",
+  publicKey: "",
+};
+
+/** Parse Paystack settings out of raw settings rows. */
+export function toPaystackSettings(
+  rows: { key: string; value: string }[],
+): PaystackSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    enabled: map.get("paystack_enabled") === "true",
+    secretKey: (map.get("paystack_secret_key") ?? "").trim(),
+    publicKey: (map.get("paystack_public_key") ?? "").trim(),
+  };
+}
+
+/** A secret is "live" once a real key is stored — until then, dev mode. */
+export function paystackIsLive(s: PaystackSettings): boolean {
+  return s.secretKey.startsWith("sk_");
+}
+
+/** Mask a stored secret for admin display: keep the last 4 characters. */
+export function maskSecret(secret: string): string {
+  if (!secret) return "";
+  return `••••••••${secret.slice(-4)}`;
 }
 
 /** Parse the expense-approval policy out of raw settings rows. */
