@@ -928,3 +928,29 @@ export const payrollItemsRelations = relations(payrollItems, ({ one }) => ({
     references: [users.id],
   }),
 }));
+
+// ---------------------------------------------------------------------------
+// Customer OTP login (v42) — phone-number sign-in for the public web shop.
+// The raw 6-digit code is NEVER stored: only sha256(`${code}:${phone}:${APP_SECRET}`).
+// Codes expire in 10 minutes and lock after 5 failed verify attempts.
+// ---------------------------------------------------------------------------
+
+export const customerOtps = mysqlTable(
+  "customer_otps",
+  {
+    id: serial("id").primaryKey(),
+    /** Normalized digits-only phone (7–15 digits, last-10 is the match key). */
+    phone: varchar("phone", { length: 20 }).notNull(),
+    codeHash: varchar("code_hash", { length: 64 }).notNull(),
+    attempts: int("attempts").notNull().default(0),
+    expiresAt: timestamp("expires_at").notNull(),
+    consumedAt: timestamp("consumed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("customer_otps_phone_idx").on(table.phone),
+    index("customer_otps_expires_idx").on(table.expiresAt),
+  ],
+);
+
+export type CustomerOtp = typeof customerOtps.$inferSelect;

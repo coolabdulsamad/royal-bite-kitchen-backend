@@ -1,6 +1,11 @@
 import { TRPCError } from "@trpc/server";
 import { publicQuery } from "../middleware";
-import { verifyStaffToken, type StaffTokenPayload } from "./jwt";
+import {
+  verifyStaffToken,
+  verifyCustomerToken,
+  type StaffTokenPayload,
+  type CustomerTokenPayload,
+} from "./jwt";
 import { ROLE_LEVEL, type StaffRole } from "@contracts/roles";
 import type { DomainKey, PermLevel } from "@contracts/permissions";
 import { getDb } from "../queries/connection";
@@ -56,6 +61,48 @@ export const superadminProcedure = publicQuery.use(({ ctx, next }) => {
     });
   }
   return next({ ctx: { ...ctx, staff } });
+});
+
+function extractCustomer(ctx: TrpcContext): CustomerTokenPayload {
+  const header = ctx.req.headers.get("authorization");
+  if (!header || !header.startsWith("Bearer ")) {
+    throw new TRPCError({ code: "UNAUTHORIZED", message: "Sign in required" });
+  }
+  try {
+    return verifyCustomerToken(header.slice(7));
+  } catch {
+    throw new TRPCError({
+      code: "UNAUTHORIZED",
+      message: "Session expired — sign in again",
+    });
+  }
+}
+
+/**
+ * Requires a signed-in customer (web shop phone+OTP account). Injects
+ * ctx.customer with { kind:"customer", sub: customers.id, phone, name }.
+ */
+export const customerProcedure = publicQuery.use(({ ctx, next }) => {
+  const customer = extractCustomer(ctx);
+  return next({ ctx: { ...ctx, customer } });
+});
+
+/**
+ * Optional customer token — injects ctx.customer when a valid customer bearer
+ * token is present, null otherwise. Never throws: guests stay guests.
+ * Used by endpoints like placeOrder that serve both guests and accounts.
+ */
+export const maybeCustomerProcedure = publicQuery.use(({ ctx, next }) => {
+  const header = ctx.req.headers.get("authorization");
+  let customer: CustomerTokenPayload | null = null;
+  if (header && header.startsWith("Bearer ")) {
+    try {
+      customer = verifyCustomerToken(header.slice(7));
+    } catch {
+      customer = null;
+    }
+  }
+  return next({ ctx: { ...ctx, customer } });
 });
 
 /**

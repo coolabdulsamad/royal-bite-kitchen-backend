@@ -1,10 +1,14 @@
 import { TRPCError } from "@trpc/server";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
 import { z } from "zod";
 import { createRouter, publicQuery } from "../middleware";
+import { customerProcedure, maybeCustomerProcedure } from "../auth/guards";
+import { signCustomerToken } from "../auth/jwt";
 import { getDb } from "../queries/connection";
 import {
   categories,
+  customerOtps,
+  customers,
   itemModifierGroups,
   menuItems,
   modifierGroups,
@@ -13,14 +17,25 @@ import {
   orders,
   settings,
 } from "@db/schema";
-import { toBusinessSettings, toOrderingSettings } from "@contracts/settings";
+import {
+  toBusinessSettings,
+  toOrderingSettings,
+  toSmsSettings,
+} from "@contracts/settings";
 import { overLimit } from "../lib/ratelimit";
 import { priceOrderLines } from "../pricing";
+import { generateOtpCode, hashOtpCode, sendTermiiSms } from "../lib/sms";
 import { log } from "../lib/logger";
 
-/** Keep digits only — customers type phones as "0803 111 2222" etc. */
+/**
+ * Keep digits only and canonicalize Nigerian numbers: 0803… → 234803…, so
+ * "0803 111 2222", "+234 803 111 2222" and "2348031112222" are ONE identity.
+ * (OTP hashes, customer lookup and order ownership all key off this.)
+ */
 function normalizePhone(raw: string): string {
-  return raw.replace(/\D/g, "");
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("0")) return `234${digits.slice(1)}`;
+  return digits;
 }
 
 /** Walk the drizzle/driver cause chain for a unique-key violation. */
@@ -171,7 +186,7 @@ export const webshopRouter = createRouter({
    * Payment happens at pickup through the normal order-pay flow, so the
    * ledger is untouched here.
    */
-  placeOrder: publicQuery
+  placeOrder: maybeCustomerProcedure
     .input(
       z.object({
         idempotencyKey: z.string().trim().min(8).max(64),
@@ -202,7 +217,11 @@ export const webshopRouter = createRouter({
         });
       }
 
-      const phone = normalizePhone(input.customerPhone);
+      // A signed-in customer's token IS their identity — the phone on the
+      // order always comes from the token, never from the form field.
+      const phone = ctx.customer
+        ? ctx.customer.phone
+        : normalizePhone(input.customerPhone);
       if (phone.length < 7 || phone.length > 15) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -367,5 +386,388 @@ export const webshopRouter = createRouter({
             : [],
         })),
       };
+    }),
+
+  // ──────────────────────────────────────────────────────────────────
+  // Phase 3 — customer accounts: phone + OTP sign-in, history, reorder.
+  // No passwords: the phone number IS the identity, the SMS code proves it.
+  // ──────────────────────────────────────────────────────────────────
+
+  /**
+   * Step 1 of sign-in: issue a 6-digit code for a phone number. Rate-limited
+   * per IP AND per phone. With no SMS provider configured the code is
+   * returned in the response (dev mode) so the flow is testable end-to-end
+   * without SMS credits; with Termii configured it goes out by SMS.
+   */
+  requestOtp: publicQuery
+    .input(z.object({ phone: z.string().trim().min(7).max(40) }))
+    .mutation(async ({ ctx, input }) => {
+      const phone = normalizePhone(input.phone);
+      if (phone.length < 7 || phone.length > 15) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Please enter a valid phone number",
+        });
+      }
+      if (
+        overLimit("otpRequest", ctx.req, 5, 10 * 60_000) ||
+        overLimit(`otp:${phone}`, ctx.req, 3, 10 * 60_000)
+      ) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many codes requested — please wait a few minutes",
+        });
+      }
+      const db = getDb();
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const sms = toSmsSettings(rows);
+      const business = toBusinessSettings(rows);
+
+      const code = generateOtpCode();
+      await db.insert(customerOtps).values({
+        phone,
+        codeHash: hashOtpCode(code, phone),
+        expiresAt: new Date(Date.now() + 10 * 60_000),
+      });
+
+      if (sms.provider === "termii" && sms.termiiApiKey) {
+        const result = await sendTermiiSms(
+          sms.termiiApiKey,
+          sms.senderId,
+          phone,
+          `${business.businessName}: your login code is ${code}. It expires in 10 minutes.`,
+        );
+        if (!result.sent) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "We could not send the SMS — please try again",
+          });
+        }
+        return { ok: true as const, provider: "sms" as const };
+      }
+      // Dev mode — code returned in the response, never sent anywhere.
+      log.info("otp issued (dev mode)", { phone: phone.slice(-4) });
+      return { ok: true as const, provider: "dev" as const, devCode: code };
+    }),
+
+  /**
+   * Step 2 of sign-in: verify the code, then find-or-create the customer by
+   * phone and return a 90-day customer token. POS-created customers whose
+   * phone was stored in another format are matched on the last 10 digits, so
+   * a returning counter customer lands on their existing record.
+   */
+  verifyOtp: publicQuery
+    .input(
+      z.object({
+        phone: z.string().trim().min(7).max(40),
+        code: z.string().trim().regex(/^\d{6}$/, "The code is 6 digits"),
+        name: z.string().trim().min(2).max(120).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const phone = normalizePhone(input.phone);
+      if (phone.length < 7 || phone.length > 15) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Please enter a valid phone number",
+        });
+      }
+      if (overLimit("otpVerify", ctx.req, 15, 10 * 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many attempts — please wait a few minutes",
+        });
+      }
+      const db = getDb();
+      const [otp] = await db
+        .select()
+        .from(customerOtps)
+        .where(and(eq(customerOtps.phone, phone), sql`${customerOtps.consumedAt} IS NULL`))
+        .orderBy(desc(customerOtps.createdAt))
+        .limit(1);
+
+      const badCode = (message: string) =>
+        new TRPCError({ code: "BAD_REQUEST", message });
+      if (!otp) throw badCode("No code found — request a new one");
+      if (otp.attempts >= 5)
+        throw badCode("Too many wrong attempts — request a new code");
+      if (otp.expiresAt.getTime() < Date.now())
+        throw badCode("That code has expired — request a new one");
+      if (hashOtpCode(input.code, phone) !== otp.codeHash) {
+        await db
+          .update(customerOtps)
+          .set({ attempts: otp.attempts + 1 })
+          .where(eq(customerOtps.id, otp.id));
+        throw badCode("Incorrect code — check the SMS and try again");
+      }
+      await db
+        .update(customerOtps)
+        .set({ consumedAt: new Date() })
+        .where(eq(customerOtps.id, otp.id));
+
+      // Find-or-create by phone; fall back to last-10-digit match so a
+      // customer saved at the POS as "+234 803 …" still lands on one record.
+      const last10 = phone.slice(-10);
+      let [customer] = await db
+        .select()
+        .from(customers)
+        .where(eq(customers.phone, phone))
+        .limit(1);
+      if (!customer) {
+        [customer] = await db
+          .select()
+          .from(customers)
+          .where(like(customers.phone, `%${last10}`))
+          .limit(1);
+      }
+      if (!customer) {
+        const name = input.name ?? `Customer ${last10.slice(-4)}`;
+        const [row] = await db
+          .insert(customers)
+          .values({ name, phone, active: true })
+          .$returningId();
+        const [created] = await db
+          .select()
+          .from(customers)
+          .where(eq(customers.id, row.id))
+          .limit(1);
+        customer = created;
+      } else if (input.name && input.name !== customer.name) {
+        await db
+          .update(customers)
+          .set({ name: input.name })
+          .where(eq(customers.id, customer.id));
+        customer = { ...customer, name: input.name };
+      }
+      if (!customer.active) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "This account is disabled — please contact the restaurant",
+        });
+      }
+
+      const token = signCustomerToken({
+        kind: "customer",
+        sub: customer.id,
+        phone,
+        name: customer.name,
+      });
+      log.info("customer signed in", { customerId: customer.id });
+      return {
+        ok: true as const,
+        token,
+        customer: { id: customer.id, name: customer.name, phone },
+      };
+    }),
+
+  /** The signed-in customer's profile + lifetime web/WhatsApp order count. */
+  myAccount: customerProcedure.query(async ({ ctx }) => {
+    if (overLimit("customerApi", ctx.req, 120, 60_000)) {
+      throw new TRPCError({
+        code: "TOO_MANY_REQUESTS",
+        message: "Too many requests — please wait a moment",
+      });
+    }
+    const db = getDb();
+    const [customer] = await db
+      .select()
+      .from(customers)
+      .where(eq(customers.id, ctx.customer.sub))
+      .limit(1);
+    if (!customer) {
+      throw new TRPCError({ code: "NOT_FOUND", message: "Account not found" });
+    }
+    const [stats] = await db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(orders)
+      .where(
+        and(
+          inArray(orders.source, ["web", "whatsapp"]),
+          like(orders.customerPhone, `%${ctx.customer.phone.slice(-10)}`),
+        ),
+      );
+    return {
+      id: customer.id,
+      name: customer.name,
+      phone: ctx.customer.phone,
+      email: customer.email,
+      address: customer.address,
+      city: customer.city,
+      memberSince: customer.createdAt.toISOString(),
+      orderCount: Number(stats?.count ?? 0),
+    };
+  }),
+
+  /** Order history for the signed-in customer, newest first. */
+  myOrders: customerProcedure
+    .input(z.object({ limit: z.number().int().min(1).max(50).default(20) }))
+    .query(async ({ ctx, input }) => {
+      if (overLimit("customerApi", ctx.req, 120, 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many requests — please wait a moment",
+        });
+      }
+      const db = getDb();
+      const last10 = ctx.customer.phone.slice(-10);
+      const rows = await db
+        .select()
+        .from(orders)
+        .where(
+          and(
+            inArray(orders.source, ["web", "whatsapp"]),
+            like(orders.customerPhone, `%${last10}`),
+          ),
+        )
+        .orderBy(desc(orders.createdAt))
+        .limit(input.limit);
+      // LIKE can over-match; confirm on the exact last 10 digits.
+      const mine = rows.filter(
+        (o) => (o.customerPhone ?? "").replace(/\D/g, "").slice(-10) === last10,
+      );
+      const ids = mine.map((o) => o.id);
+      const lines =
+        ids.length > 0
+          ? await db.select().from(orderItems).where(inArray(orderItems.orderId, ids))
+          : [];
+      return mine.map((o) => {
+        const own = lines.filter((l) => l.orderId === o.id);
+        return {
+          orderId: o.id,
+          orderNo: o.orderNo,
+          status: o.status,
+          totalKobo: o.totalKobo,
+          placedAt: o.createdAt.toISOString(),
+          itemCount: own.reduce((n, l) => n + l.quantity, 0),
+          items: own.map((l) => ({ name: l.itemName, quantity: l.quantity })),
+        };
+      });
+    }),
+
+  /**
+   * Rebuild a past order as a live-priced cart. Every line is re-priced
+   * against the CURRENT menu (prices move); lines that no longer exist, are
+   * unavailable, or have broken modifiers are returned in `unavailable` with
+   * a human-readable reason instead of failing the whole reorder.
+   */
+  reorder: customerProcedure
+    .input(z.object({ orderId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      if (overLimit("customerApi", ctx.req, 120, 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many requests — please wait a moment",
+        });
+      }
+      const db = getDb();
+      const [order] = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      const last10 = ctx.customer.phone.slice(-10);
+      const orderDigits = (order?.customerPhone ?? "").replace(/\D/g, "").slice(-10);
+      if (
+        !order ||
+        (order.source !== "web" && order.source !== "whatsapp") ||
+        orderDigits !== last10
+      ) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      }
+      const lines = await db
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, order.id));
+      const itemRows = await db
+        .select({ id: menuItems.id, imageUrl: menuItems.imageUrl })
+        .from(menuItems)
+        .where(inArray(menuItems.id, lines.map((l) => l.itemId)));
+      const imageByItem = new Map(itemRows.map((i) => [i.id, i.imageUrl]));
+
+      const available: {
+        itemId: number;
+        name: string;
+        imageUrl: string | null;
+        quantity: number;
+        unitPriceKobo: number;
+        lineTotalKobo: number;
+        optionIds: number[];
+        modifiers: {
+          optionId: number;
+          group: string;
+          option: string;
+          priceDeltaKobo: number;
+        }[];
+      }[] = [];
+      const unavailable: { name: string; reason: string }[] = [];
+
+      for (const line of lines) {
+        const optionIds = line.modifiersJson
+          ? (JSON.parse(line.modifiersJson) as { optionId: number }[]).map((m) => m.optionId)
+          : [];
+        try {
+          const { pricedLines } = await priceOrderLines(db, [
+            { itemId: line.itemId, quantity: line.quantity, optionIds },
+          ]);
+          const p = pricedLines[0];
+          available.push({
+            itemId: p.itemId,
+            name: p.itemName,
+            imageUrl: imageByItem.get(p.itemId) ?? null,
+            quantity: p.quantity,
+            unitPriceKobo: p.unitPriceKobo,
+            lineTotalKobo: p.lineTotalKobo,
+            optionIds,
+            modifiers: p.modifiers.map((m) => ({
+              optionId: m.optionId,
+              group: m.group,
+              option: m.option,
+              priceDeltaKobo: m.priceDeltaKobo,
+            })),
+          });
+        } catch (err) {
+          unavailable.push({
+            name: line.itemName,
+            reason: err instanceof TRPCError ? err.message : "Currently unavailable",
+          });
+        }
+      }
+      return { orderNo: order.orderNo, available, unavailable };
+    }),
+
+  /** Update the signed-in customer's own profile fields. */
+  updateMyProfile: customerProcedure
+    .input(
+      z.object({
+        name: z.string().trim().min(2).max(120).optional(),
+        email: z.string().trim().email("Invalid email").max(120).or(z.literal("")).optional(),
+        address: z.string().trim().max(255).optional(),
+        city: z.string().trim().max(60).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const patch: Partial<{
+        name: string;
+        email: string | null;
+        address: string | null;
+        city: string | null;
+      }> = {};
+      if (input.name !== undefined) patch.name = input.name;
+      if (input.email !== undefined) patch.email = input.email || null;
+      if (input.address !== undefined) patch.address = input.address || null;
+      if (input.city !== undefined) patch.city = input.city || null;
+      if (Object.keys(patch).length === 0) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Nothing to update" });
+      }
+      const db = getDb();
+      await db.update(customers).set(patch).where(eq(customers.id, ctx.customer.sub));
+      const [customer] = await db
+        .select({ name: customers.name })
+        .from(customers)
+        .where(eq(customers.id, ctx.customer.sub))
+        .limit(1);
+      return { ok: true as const, name: customer?.name ?? "" };
     }),
 });

@@ -18,6 +18,10 @@ export const SETTING_KEYS = [
   "ordering_min_order_kobo",
   "ordering_delivery_fee_kobo",
   "ordering_prep_notice_minutes",
+  // ------------------------------------------------- customer accounts (v42)
+  "sms_provider",
+  "sms_termii_api_key",
+  "sms_sender_id",
 ] as const;
 
 export type SettingKey = (typeof SETTING_KEYS)[number];
@@ -72,6 +76,9 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   ordering_min_order_kobo: "Minimum order",
   ordering_delivery_fee_kobo: "Delivery fee",
   ordering_prep_notice_minutes: "Preparation notice",
+  sms_provider: "SMS provider",
+  sms_termii_api_key: "Termii API key",
+  sms_sender_id: "SMS sender ID",
 };
 
 /** Online-ordering configuration (public web shop + WhatsApp channels). */
@@ -120,6 +127,31 @@ export function toOrderingSettings(
     minOrderKobo: kobo("ordering_min_order_kobo", 0),
     deliveryFeeKobo: kobo("ordering_delivery_fee_kobo", 0),
     prepNoticeMinutes: Math.min(240, kobo("ordering_prep_notice_minutes", 20)),
+  };
+}
+
+/** SMS delivery configuration for customer OTP codes (v42). */
+export interface SmsSettings {
+  /** "none" (dev — code is returned in the API response) or "termii". */
+  provider: "none" | "termii";
+  termiiApiKey: string;
+  senderId: string;
+}
+
+export const DEFAULT_SMS_SETTINGS: SmsSettings = {
+  provider: "none",
+  termiiApiKey: "",
+  senderId: "RoyalBite",
+};
+
+/** Parse SMS settings out of raw settings rows. */
+export function toSmsSettings(rows: { key: string; value: string }[]): SmsSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const provider = map.get("sms_provider") === "termii" ? "termii" : "none";
+  return {
+    provider,
+    termiiApiKey: (map.get("sms_termii_api_key") ?? "").trim(),
+    senderId: (map.get("sms_sender_id") || DEFAULT_SMS_SETTINGS.senderId).slice(0, 11),
   };
 }
 

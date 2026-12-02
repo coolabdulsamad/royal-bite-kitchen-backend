@@ -155,6 +155,13 @@
       "when": 1796130000000,
       "tag": "0021_ordering_channels",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "5",
+      "when": 1796169600000,
+      "tag": "0022_customer_otps",
+      "breakpoints": true
     }
   ]
 }
