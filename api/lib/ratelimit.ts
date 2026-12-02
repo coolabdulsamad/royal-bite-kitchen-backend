@@ -23,17 +23,27 @@ export function clientIp(req: Request): string {
  * max hits inside `windowMs`.
  */
 export function overLimit(name: string, req: Request, limit: number, windowMs: number): boolean {
+  return overLimitKey(name, clientIp(req), limit, windowMs);
+}
+
+/**
+ * Same sliding-window limiter keyed by an arbitrary string instead of the
+ * client IP — used for per-phone caps on the WhatsApp webhook (Meta's
+ * servers all share a handful of IPs, so IP-keying would punish everyone
+ * for one runaway chatter).
+ */
+export function overLimitKey(name: string, key: string, limit: number, windowMs: number): boolean {
   const now = Date.now();
-  const key = `${name}:${clientIp(req)}`;
-  let bucket = buckets.get(key);
+  const bucketKey = `${name}:${key}`;
+  let bucket = buckets.get(bucketKey);
   if (!bucket) {
     bucket = { hits: [] };
-    buckets.set(key, bucket);
+    buckets.set(bucketKey, bucket);
   }
   bucket.hits = bucket.hits.filter((t) => now - t < windowMs);
   if (bucket.hits.length >= limit) return true;
   bucket.hits.push(now);
-  // opportunistic cleanup so a flood of unique IPs can't grow the map forever
+  // opportunistic cleanup so a flood of unique keys can't grow the map forever
   if (buckets.size > 10_000) {
     for (const [k, b] of buckets) {
       if (b.hits.length === 0 || now - b.hits[b.hits.length - 1] > windowMs) buckets.delete(k);

@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, like, sql } from "drizzle-orm";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { createRouter, publicQuery } from "../middleware";
@@ -7,13 +7,9 @@ import { customerProcedure, maybeCustomerProcedure } from "../auth/guards";
 import { signCustomerToken } from "../auth/jwt";
 import { getDb } from "../queries/connection";
 import {
-  categories,
   customerOtps,
   customers,
-  itemModifierGroups,
   menuItems,
-  modifierGroups,
-  modifierOptions,
   orderItems,
   orders,
   paymentIntents,
@@ -28,6 +24,8 @@ import {
 } from "@contracts/settings";
 import { overLimit } from "../lib/ratelimit";
 import { priceOrderLines } from "../pricing";
+import { loadPublicMenu } from "../lib/publicMenu";
+import { placeChannelOrder } from "../lib/placeOrder";
 import { generateOtpCode, hashOtpCode, sendTermiiSms } from "../lib/sms";
 import {
   PAY_INTENT_TTL_MS,
@@ -47,22 +45,6 @@ function normalizePhone(raw: string): string {
   const digits = raw.replace(/\D/g, "");
   if (digits.length === 11 && digits.startsWith("0")) return `234${digits.slice(1)}`;
   return digits;
-}
-
-/** Walk the drizzle/driver cause chain for a unique-key violation. */
-function isDuplicateKey(err: unknown): boolean {
-  let e: unknown = err;
-  while (e) {
-    if (typeof e === "object" && e !== null) {
-      const rec = e as { code?: unknown; errno?: unknown; message?: unknown; cause?: unknown };
-      if (rec.code === "ER_DUP_ENTRY" || rec.errno === 1062) return true;
-      if (typeof rec.message === "string" && rec.message.includes("Duplicate entry")) return true;
-      e = rec.cause;
-      continue;
-    }
-    break;
-  }
-  return false;
 }
 
 const cartLineSchema = z.object({
@@ -125,71 +107,10 @@ export const webshopRouter = createRouter({
       return { ...base, categories: [] as const };
     }
 
-    const [cats, items, groups, options, links] = await Promise.all([
-      db.query.categories.findMany({
-        where: eq(categories.active, true),
-        orderBy: [asc(categories.sortOrder), asc(categories.id)],
-      }),
-      db.query.menuItems.findMany({
-        where: eq(menuItems.available, true),
-        orderBy: [asc(menuItems.sortOrder), asc(menuItems.id)],
-      }),
-      db.query.modifierGroups.findMany({ orderBy: [asc(modifierGroups.id)] }),
-      db.query.modifierOptions.findMany({
-        where: eq(modifierOptions.active, true),
-        orderBy: [asc(modifierOptions.id)],
-      }),
-      db.query.itemModifierGroups.findMany({
-        orderBy: [asc(itemModifierGroups.sortOrder), asc(itemModifierGroups.id)],
-      }),
-    ]);
-
-    const groupById = new Map(groups.map((g) => [g.id, g]));
-    const optionsByGroup = new Map<number, typeof options>();
-    for (const o of options) {
-      const list = optionsByGroup.get(o.groupId) ?? [];
-      list.push(o);
-      optionsByGroup.set(o.groupId, list);
-    }
-    const linksByItem = new Map<number, typeof links>();
-    for (const l of links) {
-      const list = linksByItem.get(l.itemId) ?? [];
-      list.push(l);
-      linksByItem.set(l.itemId, list);
-    }
-
-    return {
-      ...base,
-      categories: cats
-        .map((cat) => ({
-          id: cat.id,
-          name: cat.name,
-          items: items
-            .filter((it) => it.categoryId === cat.id)
-            .map((it) => ({
-              id: it.id,
-              name: it.name,
-              description: it.description ?? "",
-              priceKobo: it.priceKobo,
-              imageUrl: it.imageUrl ?? "",
-              modifierGroups: (linksByItem.get(it.id) ?? [])
-                .map((l) => groupById.get(l.groupId))
-                .filter((g): g is NonNullable<typeof g> => Boolean(g))
-                .map((g) => ({
-                  id: g.id,
-                  name: g.name,
-                  selectionType: g.selectionType,
-                  required: g.required,
-                  options: (optionsByGroup.get(g.id) ?? []).map((o) => ({
-                    id: o.id,
-                    name: o.name,
-                    priceDeltaKobo: o.priceDeltaKobo,
-                  })),
-                })),
-            })),
-        }))
-        .filter((cat) => cat.items.length > 0),
-    };
+    // Shared with the WhatsApp bot (api/lib/publicMenu.ts) — both channels
+    // show the same availability and prices.
+    const menu = await loadPublicMenu(db);
+    return { ...base, categories: menu };
   }),
 
   /**
@@ -246,81 +167,26 @@ export const webshopRouter = createRouter({
         });
       }
 
-      const { pricedLines, subtotalKobo } = await priceOrderLines(db, input.items);
-      if (ordering.minOrderKobo > 0 && subtotalKobo < ordering.minOrderKobo) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: `Minimum order is ₦${(ordering.minOrderKobo / 100).toLocaleString("en-NG")}`,
-        });
-      }
-
-      const label = input.customerName.slice(0, 64);
-      try {
-        const created = await db.transaction(async (tx) => {
-          const [row] = await tx
-            .insert(orders)
-            .values({
-              orderNo: "PENDING",
-              label,
-              notes: input.notes || null,
-              staffId: null,
-              totalKobo: subtotalKobo,
-              source: "web",
-              externalId: input.idempotencyKey,
-              customerName: input.customerName,
-              customerPhone: phone,
-            })
-            .$returningId();
-          const orderNo = `ORD-${String(row.id).padStart(6, "0")}`;
-          await tx.update(orders).set({ orderNo }).where(eq(orders.id, row.id));
-          for (const line of pricedLines) {
-            await tx.insert(orderItems).values({
-              orderId: row.id,
-              itemId: line.itemId,
-              itemName: line.itemName,
-              unitPriceKobo: line.unitPriceKobo,
-              modifiersJson:
-                line.modifiers.length > 0 ? JSON.stringify(line.modifiers) : null,
-              quantity: line.quantity,
-              lineTotalKobo: line.lineTotalKobo,
-            });
-          }
-          return { orderId: row.id, orderNo };
-        });
-        log.info("web order placed", {
-          orderId: created.orderId,
-          orderNo: created.orderNo,
-          totalKobo: subtotalKobo,
-          phone: phone.slice(-4).padStart(phone.length, "*"),
-        });
-        return {
-          ok: true as const,
-          duplicate: false,
-          orderId: created.orderId,
-          orderNo: created.orderNo,
-          totalKobo: subtotalKobo,
-          prepNoticeMinutes: ordering.prepNoticeMinutes,
-        };
-      } catch (err) {
-        if (isDuplicateKey(err)) {
-          const [existing] = await db
-            .select({ id: orders.id, orderNo: orders.orderNo, totalKobo: orders.totalKobo })
-            .from(orders)
-            .where(and(eq(orders.source, "web"), eq(orders.externalId, input.idempotencyKey)))
-            .limit(1);
-          if (existing) {
-            return {
-              ok: true as const,
-              duplicate: true,
-              orderId: existing.id,
-              orderNo: existing.orderNo,
-              totalKobo: existing.totalKobo,
-              prepNoticeMinutes: ordering.prepNoticeMinutes,
-            };
-          }
-        }
-        throw err;
-      }
+      // Shared core (api/lib/placeOrder.ts): server-side pricing, min-order
+      // check, transactional insert, duplicate-key read-back. The WhatsApp
+      // bot places orders through the exact same path.
+      const placed = await placeChannelOrder(db, {
+        source: "web",
+        phone,
+        customerName: input.customerName,
+        notes: input.notes,
+        lines: input.items,
+        idempotencyKey: input.idempotencyKey,
+        minOrderKobo: ordering.minOrderKobo,
+      });
+      return {
+        ok: true as const,
+        duplicate: placed.duplicate,
+        orderId: placed.orderId,
+        orderNo: placed.orderNo,
+        totalKobo: placed.totalKobo,
+        prepNoticeMinutes: ordering.prepNoticeMinutes,
+      };
     }),
 
   /**

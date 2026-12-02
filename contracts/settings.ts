@@ -26,6 +26,13 @@ export const SETTING_KEYS = [
   "paystack_enabled",
   "paystack_secret_key",
   "paystack_public_key",
+  // ------------------------------------------------- WhatsApp bot (v44)
+  "whatsapp_phone_number_id",
+  "whatsapp_access_token",
+  "whatsapp_app_secret",
+  "whatsapp_verify_token",
+  "whatsapp_business_number",
+  "whatsapp_welcome_text",
 ] as const;
 
 export type SettingKey = (typeof SETTING_KEYS)[number];
@@ -38,6 +45,13 @@ export const SUPERADMIN_SETTING_KEYS: readonly SettingKey[] = [
   "paystack_enabled",
   "paystack_secret_key",
   "paystack_public_key",
+  // WhatsApp Cloud API credentials + bot texts — superadmin only, secrets masked.
+  "whatsapp_phone_number_id",
+  "whatsapp_access_token",
+  "whatsapp_app_secret",
+  "whatsapp_verify_token",
+  "whatsapp_business_number",
+  "whatsapp_welcome_text",
 ];
 
 export interface BusinessSettings {
@@ -90,6 +104,12 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   paystack_enabled: "Online card payments",
   paystack_secret_key: "Paystack secret key",
   paystack_public_key: "Paystack public key",
+  whatsapp_phone_number_id: "WhatsApp phone number ID",
+  whatsapp_access_token: "WhatsApp access token",
+  whatsapp_app_secret: "WhatsApp app secret",
+  whatsapp_verify_token: "WhatsApp webhook verify token",
+  whatsapp_business_number: "WhatsApp business number",
+  whatsapp_welcome_text: "WhatsApp welcome message",
 };
 
 /** Online-ordering configuration (public web shop + WhatsApp channels). */
@@ -197,6 +217,58 @@ export function toPaystackSettings(
 /** A secret is "live" once a real key is stored — until then, dev mode. */
 export function paystackIsLive(s: PaystackSettings): boolean {
   return s.secretKey.startsWith("sk_");
+}
+
+/** WhatsApp Cloud API configuration (v44 / Phase 5 bot). */
+export interface WhatsAppSettings {
+  /** Meta phone-number id (the sender identity on the Cloud API). */
+  phoneNumberId: string;
+  /** Permanent access token — NEVER leaves the API (masked in admin reads). */
+  accessToken: string;
+  /** Meta app secret — signs inbound webhooks (X-Hub-Signature-256). */
+  appSecret: string;
+  /** Shared secret for the webhook GET handshake (we choose it, Meta echoes it). */
+  verifyToken: string;
+  /** Display number customers chat with (e.g. +234 913 730 7649). */
+  businessNumber: string;
+  /** First message a new chatter receives (editable, 500 chars max). */
+  welcomeText: string;
+}
+
+export const DEFAULT_WHATSAPP_SETTINGS: WhatsAppSettings = {
+  phoneNumberId: "",
+  accessToken: "",
+  appSecret: "",
+  verifyToken: "",
+  businessNumber: "",
+  welcomeText:
+    "Welcome to Royal Bite Kitchen! 🍽️ Reply MENU to browse and order, STATUS <order no> to track an order, or STAFF to talk to a person.",
+};
+
+/** Parse WhatsApp settings out of raw settings rows. */
+export function toWhatsappSettings(
+  rows: { key: string; value: string }[],
+): WhatsAppSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    phoneNumberId: (map.get("whatsapp_phone_number_id") ?? "").trim(),
+    accessToken: (map.get("whatsapp_access_token") ?? "").trim(),
+    appSecret: (map.get("whatsapp_app_secret") ?? "").trim(),
+    verifyToken: (map.get("whatsapp_verify_token") ?? "").trim(),
+    businessNumber: (map.get("whatsapp_business_number") ?? "").trim().slice(0, 40),
+    welcomeText: (
+      map.get("whatsapp_welcome_text") || DEFAULT_WHATSAPP_SETTINGS.welcomeText
+    ).slice(0, 500),
+  };
+}
+
+/**
+ * Live = credentials to actually reach Meta are stored. Without them the bot
+ * still runs the full conversation, but outbound replies are only recorded
+ * in the message log (dev mode — same idea as the Paystack simulator).
+ */
+export function whatsappIsLive(s: WhatsAppSettings): boolean {
+  return s.accessToken.length > 0 && s.phoneNumberId.length > 0;
 }
 
 /** Mask a stored secret for admin display: keep the last 4 characters. */

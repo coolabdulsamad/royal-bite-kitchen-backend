@@ -1004,3 +1004,66 @@ export const paymentIntents = mysqlTable(
 );
 
 export type PaymentIntent = typeof paymentIntents.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// WhatsApp ordering bot (v44 / Phase 5) — one active session per phone holds
+// the bot state machine position + cart snapshot (30-min sliding expiry);
+// whatsapp_messages logs BOTH directions of every conversation (inbound rows
+// carry Meta's wamid so webhook retries dedupe on the unique index) and
+// doubles as the dev-mode outbox when no live Meta credentials are stored;
+// whatsapp_optouts honors STOP — opted-out phones get no bot replies and no
+// order notifications until they message START again.
+// ---------------------------------------------------------------------------
+
+export const whatsappSessions = mysqlTable(
+  "whatsapp_sessions",
+  {
+    id: serial("id").primaryKey(),
+    /** Canonical digits-only phone (Meta sends full international format). */
+    phone: varchar("phone", { length: 20 }).notNull().unique(),
+    /** State machine position: start | menu | items | item | qty | cart | checkout_name | confirm. */
+    state: varchar("state", { length: 40 }).notNull().default("start"),
+    /** Cart lines JSON — OrderLineInput[] {itemId, quantity, optionIds}. */
+    cartJson: text("cart_json").notNull(),
+    /** Flow context JSON — current category/item, modifier picks, name… */
+    contextJson: text("context_json").notNull(),
+    /** "Talk to staff" flag — surfaces in the staff notification feed. */
+    needsStaff: boolean("needs_staff").notNull().default(false),
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+  },
+  (table) => [
+    index("whatsapp_sessions_expires_idx").on(table.expiresAt),
+    index("whatsapp_sessions_needs_staff_idx").on(table.needsStaff),
+  ],
+);
+
+export const whatsappMessages = mysqlTable(
+  "whatsapp_messages",
+  {
+    id: serial("id").primaryKey(),
+    phone: varchar("phone", { length: 20 }).notNull(),
+    direction: mysqlEnum("direction", ["in", "out"]).notNull(),
+    /** text | list | buttons | notification */
+    kind: varchar("kind", { length: 20 }).notNull().default("text"),
+    /** Meta's wamid on inbound messages — unique so retries dedupe. */
+    waMessageId: varchar("wa_message_id", { length: 80 }),
+    /** Human-readable body (what the customer said / what the bot sent). */
+    body: text("body").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("whatsapp_messages_wa_id_unique").on(table.waMessageId),
+    index("whatsapp_messages_phone_idx").on(table.phone),
+    index("whatsapp_messages_created_idx").on(table.createdAt),
+  ],
+);
+
+export const whatsappOptouts = mysqlTable("whatsapp_optouts", {
+  phone: varchar("phone", { length: 20 }).primaryKey(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type WhatsappSession = typeof whatsappSessions.$inferSelect;
+export type WhatsappMessage = typeof whatsappMessages.$inferSelect;

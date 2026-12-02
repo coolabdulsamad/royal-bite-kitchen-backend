@@ -11,6 +11,7 @@ import {
   type OrderStatus,
 } from "@contracts/orders";
 import { priceOrderLines, type ModifierSnapshot } from "../pricing";
+import { notifyWhatsAppOrderStatus } from "../lib/whatsappBot";
 
 const lineSchema = z.object({
   itemId: z.number().int().positive(),
@@ -269,7 +270,13 @@ export const ordersRouter = createRouter({
         .from(orders)
         .where(eq(orders.id, input.orderId))
         .limit(1);
-      return { ok: true as const, orderId: input.orderId, status: after?.status ?? input.to };
+      // WhatsApp customers get a chat message when their food starts cooking
+      // and when it's ready (dev mode: recorded in the WhatsApp log).
+      const realStatus = after?.status ?? input.to;
+      if (realStatus === "preparing" || realStatus === "ready") {
+        void notifyWhatsAppOrderStatus(db, { orderId: input.orderId, event: realStatus });
+      }
+      return { ok: true as const, orderId: input.orderId, status: realStatus };
     }),
 
   /**
@@ -328,6 +335,12 @@ export const ordersRouter = createRouter({
           message: "This order changed while you were cancelling — refresh the board",
         });
       }
+      // Let a WhatsApp customer know their order was cancelled (best-effort).
+      void notifyWhatsAppOrderStatus(db, {
+        orderId: order.id,
+        event: "cancelled",
+        reason: input.reason,
+      });
       return { ok: true as const, orderId: order.id, orderNo: order.orderNo };
     }),
 

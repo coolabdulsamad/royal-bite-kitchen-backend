@@ -1,0 +1,917 @@
+/**
+ * WhatsApp ordering bot — the state machine behind the Phase 5 chat ordering
+ * channel. Inbound messages arrive from api/routes/whatsappWebhook.ts (Meta
+ * Cloud API webhook in live mode, simulated payloads in dev); every reply is
+ * recorded in whatsapp_messages and — when live credentials are stored —
+ * actually sent through the Cloud API.
+ *
+ * Design rules (plan §Phase 5):
+ *  - one active session per phone (whatsapp_sessions, 30-min sliding expiry);
+ *    abandoned carts expire cleanly and the next message starts fresh;
+ *  - ordering runs through placeChannelOrder — the SAME pricing/idempotency
+ *    core as the web shop, so a WhatsApp cart costs exactly what the web app
+ *    would charge and webhook retries can never double-fire the kitchen;
+ *  - STOP / START opt-out honored before anything else;
+ *  - unknown input never dead-ends: it always lands on help + menu hint;
+ *  - "talk to staff" sets needs_staff, which surfaces in the staff
+ *    notification feed + the WhatsApp log in Settings.
+ */
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import {
+  orders,
+  settings,
+  whatsappMessages,
+  whatsappOptouts,
+  whatsappSessions,
+} from "@db/schema";
+import {
+  toBusinessSettings,
+  toOrderingSettings,
+  toWhatsappSettings,
+  whatsappIsLive,
+  type WhatsAppSettings,
+} from "@contracts/settings";
+import { formatNaira } from "@contracts/money";
+import { sendMessage, type OutboundMessage } from "./whatsapp";
+import { loadPublicMenu, type PublicMenuCategory, type PublicMenuItem } from "./publicMenu";
+import { placeChannelOrder, isDuplicateKey } from "./placeOrder";
+import { priceOrderLines, type OrderLineInput } from "../pricing";
+import { log } from "./logger";
+import type { getDb } from "../queries/connection";
+
+type Db = ReturnType<typeof getDb>;
+
+const SESSION_TTL_MS = 30 * 60_000;
+const ITEMS_PER_PAGE = 9; // 10-row list limit, minus the "More items ▶" row
+
+/** Canonical digits-only phone (same rule as webshop.normalizePhone). */
+export function normalizeWaPhone(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("0")) return `234${digits.slice(1)}`;
+  return digits;
+}
+
+interface SessionContext {
+  catId?: number;
+  page?: number;
+  itemId?: number;
+  groupIdx?: number;
+  chosen?: number[];
+  profileName?: string;
+  name?: string;
+  /** Ids in the order they were last listed — enables "reply with 3". */
+  shownIds?: number[];
+  lastOrderNo?: string;
+}
+
+interface Session {
+  id: number;
+  phone: string;
+  state: string;
+  cart: OrderLineInput[];
+  ctx: SessionContext;
+  needsStaff: boolean;
+}
+
+interface BotEnv {
+  wa: WhatsAppSettings;
+  businessName: string;
+  businessPhone: string;
+  prepNoticeMinutes: number;
+  minOrderKobo: number;
+  menu: PublicMenuCategory[];
+  origin: string;
+}
+
+// ---------------------------------------------------------------------------
+// Transport: every reply is logged; live mode also sends it through Meta.
+// ---------------------------------------------------------------------------
+
+async function reply(
+  db: Db,
+  wa: WhatsAppSettings,
+  phone: string,
+  msg: OutboundMessage,
+): Promise<void> {
+  const kind = msg.type === "text" ? "text" : msg.type;
+  await db.insert(whatsappMessages).values({
+    phone,
+    direction: "out",
+    kind,
+    body: msg.body.slice(0, 4000),
+  });
+  if (!whatsappIsLive(wa)) return; // dev mode: the log IS the outbox
+  try {
+    await sendMessage(wa.accessToken, wa.phoneNumberId, phone, msg);
+  } catch (err) {
+    // Never let a Meta outage break the conversation record — the log row
+    // above is already written, and the next inbound message re-syncs state.
+    log.error("whatsapp send failed", { phone: phone.slice(-4), err: String(err) });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session persistence
+// ---------------------------------------------------------------------------
+
+async function loadSession(
+  db: Db,
+  phone: string,
+): Promise<{ session: Session | null; expired: boolean }> {
+  const [row] = await db
+    .select()
+    .from(whatsappSessions)
+    .where(eq(whatsappSessions.phone, phone))
+    .limit(1);
+  if (!row) return { session: null, expired: false };
+  if (row.expiresAt.getTime() < Date.now()) {
+    await db.delete(whatsappSessions).where(eq(whatsappSessions.id, row.id));
+    return { session: null, expired: true };
+  }
+  let cart: OrderLineInput[] = [];
+  let ctx: SessionContext = {};
+  try {
+    cart = JSON.parse(row.cartJson) as OrderLineInput[];
+  } catch {
+    cart = [];
+  }
+  try {
+    ctx = JSON.parse(row.contextJson) as SessionContext;
+  } catch {
+    ctx = {};
+  }
+  return {
+    session: {
+      id: row.id,
+      phone: row.phone,
+      state: row.state,
+      cart: Array.isArray(cart) ? cart : [],
+      ctx,
+      needsStaff: row.needsStaff,
+    },
+    expired: false,
+  };
+}
+
+async function saveSession(
+  db: Db,
+  phone: string,
+  state: string,
+  cart: OrderLineInput[],
+  ctx: SessionContext,
+  needsStaff: boolean,
+): Promise<void> {
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+  const cartJson = JSON.stringify(cart);
+  const contextJson = JSON.stringify(ctx);
+  await db
+    .insert(whatsappSessions)
+    .values({ phone, state, cartJson, contextJson, needsStaff, expiresAt })
+    .onDuplicateKeyUpdate({
+      set: { state, cartJson, contextJson, needsStaff, expiresAt },
+    });
+}
+
+async function deleteSession(db: Db, phone: string): Promise<void> {
+  await db.delete(whatsappSessions).where(eq(whatsappSessions.phone, phone));
+}
+
+// ---------------------------------------------------------------------------
+// Message builders
+// ---------------------------------------------------------------------------
+
+function cartLineKey(l: OrderLineInput): string {
+  return `${l.itemId}:${[...l.optionIds].sort((a, b) => a - b).join(",")}`;
+}
+
+function findItem(menu: PublicMenuCategory[], itemId: number): PublicMenuItem | null {
+  for (const c of menu) for (const it of c.items) if (it.id === itemId) return it;
+  return null;
+}
+
+function findCategory(menu: PublicMenuCategory[], catId: number): PublicMenuCategory | null {
+  return menu.find((c) => c.id === catId) ?? null;
+}
+
+async function sendCategories(db: Db, env: BotEnv, session: Session): Promise<void> {
+  if (env.menu.length === 0) {
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body: `Our menu isn't available right now — please call ${env.businessPhone || "us"} to order. 🙏`,
+    });
+    return;
+  }
+  session.state = "menu";
+  session.ctx = { ...session.ctx, shownIds: env.menu.map((c) => c.id) };
+  await reply(db, env.wa, session.phone, {
+    type: "list",
+    body:
+      `What are you craving? 🍽️ Pick a category below — or type STATUS <order no> to track an order, ` +
+      `CART to review your order, STAFF to talk to a person.`,
+    buttonLabel: "View menu",
+    sectionTitle: "Menu categories",
+    rows: env.menu.slice(0, 10).map((c) => ({ id: `cat_${c.id}`, title: c.name })),
+  });
+}
+
+async function sendItems(
+  db: Db,
+  env: BotEnv,
+  session: Session,
+  catId: number,
+  page: number,
+): Promise<void> {
+  const cat = findCategory(env.menu, catId);
+  if (!cat) {
+    await sendCategories(db, env, session);
+    return;
+  }
+  const offset = page * ITEMS_PER_PAGE;
+  const slice = cat.items.slice(offset, offset + ITEMS_PER_PAGE);
+  const hasMore = offset + ITEMS_PER_PAGE < cat.items.length;
+  session.state = "items";
+  session.ctx = { ...session.ctx, catId, page, shownIds: slice.map((i) => i.id) };
+  const rows = slice.map((it) => ({
+    id: `item_${it.id}`,
+    title: it.name,
+    description: formatNaira(it.priceKobo),
+  }));
+  if (hasMore) {
+    rows.push({
+      id: `page_${catId}_${page + 1}`,
+      title: "More items ▶",
+      description: `${cat.items.length - offset - slice.length} more in ${cat.name}`,
+    });
+  }
+  await reply(db, env.wa, session.phone, {
+    type: "list",
+    body: `*${cat.name}* — tap an item to add it (type MENU anytime to jump back to categories):`,
+    buttonLabel: "Choose item",
+    sectionTitle: cat.name,
+    rows,
+  });
+}
+
+async function sendModifierGroup(db: Db, env: BotEnv, session: Session): Promise<void> {
+  const item = findItem(env.menu, session.ctx.itemId ?? -1);
+  if (!item) {
+    await sendCategories(db, env, session);
+    return;
+  }
+  const group = item.modifierGroups[session.ctx.groupIdx ?? 0];
+  if (!group) {
+    await sendQty(db, env, session);
+    return;
+  }
+  const multi = group.selectionType !== "single";
+  const chosen = new Set(session.ctx.chosen ?? []);
+  const rows = group.options.map((o) => ({
+    id: `mod_${o.id}`,
+    title: `${chosen.has(o.id) ? "✓ " : ""}${o.name}`,
+    description:
+      o.priceDeltaKobo > 0 ? `+ ${formatNaira(o.priceDeltaKobo)}` : "No extra charge",
+  }));
+  if (multi) {
+    rows.push({
+      id: "moddone",
+      title: "Done ✓",
+      description: group.required ? "Required — pick at least one" : "Continue",
+    });
+  }
+  session.state = "item";
+  await reply(db, env.wa, session.phone, {
+    type: "list",
+    body:
+      `*${item.name}* — ${group.name}` +
+      (multi ? " (pick any, then Done ✓)" : " (pick one)") +
+      ":",
+    buttonLabel: "Choose",
+    sectionTitle: group.name,
+    rows,
+  });
+}
+
+async function sendQty(db: Db, env: BotEnv, session: Session): Promise<void> {
+  const item = findItem(env.menu, session.ctx.itemId ?? -1);
+  if (!item) {
+    await sendCategories(db, env, session);
+    return;
+  }
+  session.state = "qty";
+  await reply(db, env.wa, session.phone, {
+    type: "list",
+    body: `How many × *${item.name}*?`,
+    buttonLabel: "Quantity",
+    sectionTitle: item.name,
+    rows: [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({
+      id: `qty_${n}`,
+      title: `${n}`,
+    })),
+  });
+}
+
+async function sendCart(db: Db, env: BotEnv, session: Session, note?: string): Promise<void> {
+  if (session.cart.length === 0) {
+    session.state = "menu";
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body: `Your cart is empty 🛒 — type MENU to start browsing.`,
+    });
+    return;
+  }
+  let priced;
+  try {
+    priced = await priceOrderLines(db, session.cart);
+  } catch (err) {
+    // An item went unavailable mid-chat — drop broken lines and say so.
+    session.cart = [];
+    session.state = "menu";
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body:
+        `Something in your cart just became unavailable, so I cleared it to be safe 🙏 ` +
+        `Type MENU to start again — sorry about that!`,
+    });
+    return;
+  }
+  session.state = "cart";
+  const lines = priced.pricedLines.map(
+    (l) =>
+      `• ${l.quantity}× ${l.itemName}${l.modifiers.length > 0 ? ` (${l.modifiers.map((m) => m.option).join(", ")})` : ""} — ${formatNaira(l.lineTotalKobo)}`,
+  );
+  await reply(db, env.wa, session.phone, {
+    type: "buttons",
+    body:
+      (note ? `${note}\n\n` : "") +
+      `🛒 *Your order:*\n${lines.join("\n")}\n\n*Total: ${formatNaira(priced.subtotalKobo)}*` +
+      `\n(pay at pickup — ready in about ${env.prepNoticeMinutes} min)`,
+    buttons: [
+      { id: "addmore", title: "＋ Add more" },
+      { id: "checkout", title: "Checkout ✅" },
+      { id: "clearcart", title: "Clear cart" },
+    ],
+  });
+}
+
+async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void> {
+  const priced = await priceOrderLines(db, session.cart);
+  session.state = "confirm";
+  const lines = priced.pricedLines.map(
+    (l) => `• ${l.quantity}× ${l.itemName} — ${formatNaira(l.lineTotalKobo)}`,
+  );
+  await reply(db, env.wa, session.phone, {
+    type: "buttons",
+    body:
+      `Please confirm 🙏\n\n${lines.join("\n")}\n\n` +
+      `*Total: ${formatNaira(priced.subtotalKobo)}*\n` +
+      `Name: ${session.ctx.name}\nPickup at ${env.businessName}` +
+      `\n\nPay when you collect — cash, card or transfer.`,
+    buttons: [
+      { id: "confirm", title: "✅ Place order" },
+      { id: "cancel", title: "✖ Cancel" },
+    ],
+  });
+}
+
+async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Promise<void> {
+  if (session.cart.length === 0 || !session.ctx.name) {
+    await sendCategories(db, env, session);
+    return;
+  }
+  try {
+    const placed = await placeChannelOrder(db, {
+      source: "whatsapp",
+      phone: session.phone,
+      customerName: session.ctx.name,
+      lines: session.cart,
+      idempotencyKey: `wa-${session.phone}-${session.id}`,
+      minOrderKobo: env.minOrderKobo,
+    });
+    session.ctx.lastOrderNo = placed.orderNo;
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body:
+        `🎉 Order *${placed.orderNo}* confirmed${placed.duplicate ? " (already placed)" : ""}!\n\n` +
+        `Total: ${formatNaira(placed.totalKobo)} — pay at pickup.\n` +
+        `Ready in about ${env.prepNoticeMinutes} minutes. We'll message you here when it's on the fire and when it's ready.\n\n` +
+        `Track it anytime: type STATUS ${placed.orderNo}\n` +
+        `or visit ${env.origin}/order/track?no=${placed.orderNo}`,
+    });
+    // The order is placed — retire the session so the next message starts a
+    // fresh cart (and a fresh idempotency key).
+    await deleteSession(db, session.phone);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Something went wrong";
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body: `I couldn't place that order: ${message}\n\nType CART to review your order or MENU to start over.`,
+    });
+  }
+}
+
+async function sendStatus(
+  db: Db,
+  env: BotEnv,
+  phone: string,
+  orderNoRaw: string,
+): Promise<void> {
+  const orderNo = orderNoRaw.trim().toUpperCase();
+  const [order] = await db
+    .select({
+      orderNo: orders.orderNo,
+      status: orders.status,
+      totalKobo: orders.totalKobo,
+      customerPhone: orders.customerPhone,
+    })
+    .from(orders)
+    .where(and(eq(orders.orderNo, orderNo), inArray(orders.source, ["web", "whatsapp"])))
+    .limit(1);
+  // Same anti-oracle rule as webshop.trackOrder: wrong phone = "not found".
+  if (!order || !order.customerPhone || !order.customerPhone.endsWith(phone.slice(-10))) {
+    await reply(db, env.wa, phone, {
+      type: "text",
+      body: `I couldn't find order "${orderNo}" on this number 🤔 — check the number and try again (e.g. STATUS ORD-000123).`,
+    });
+    return;
+  }
+  const statusText: Record<string, string> = {
+    placed: "received and waiting for the kitchen 📋",
+    preparing: "on the fire right now 👨‍🍳",
+    ready: `READY for pickup ✅ — come on over! (${formatNaira(order.totalKobo)}, pay at pickup)`,
+    served: "served — enjoy! 😋",
+    completed: "completed — thank you! 🙏",
+    cancelled: "cancelled. Sorry about that — call us if this looks wrong.",
+  };
+  await reply(db, env.wa, phone, {
+    type: "text",
+    body: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}`,
+  });
+}
+
+async function sendHelp(db: Db, env: BotEnv, phone: string): Promise<void> {
+  await reply(db, env.wa, phone, {
+    type: "text",
+    body:
+      `Here's what I can do 🤖\n\n` +
+      `• *MENU* — browse and place an order\n` +
+      `• *CART* — review what you've picked\n` +
+      `• *STATUS ORD-000123* — track an order\n` +
+      `• *STAFF* — talk to a person\n` +
+      `• *STOP* — no more messages from us\n\n` +
+      `You can also order on the web: ${env.origin}/order`,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Inbound entry point
+// ---------------------------------------------------------------------------
+
+export interface InboundArgs {
+  phone: string;
+  waMessageId?: string;
+  text?: string;
+  replyId?: string;
+  replyTitle?: string;
+  profileName?: string;
+  origin: string;
+}
+
+export async function handleInbound(db: Db, args: InboundArgs): Promise<string> {
+  const phone = normalizeWaPhone(args.phone);
+  if (phone.length < 7 || phone.length > 15) return "bad-phone";
+
+  // Inbound dedupe: Meta retries webhook deliveries, so the wamid unique
+  // index is the idempotency latch — a retried message is logged once and
+  // processed once. (Dev payloads without a wamid skip this.)
+  if (args.waMessageId) {
+    try {
+      await db.insert(whatsappMessages).values({
+        phone,
+        direction: "in",
+        kind: "text",
+        waMessageId: args.waMessageId,
+        body: (args.text ?? (args.replyTitle ? `[tap] ${args.replyTitle}` : args.replyId ?? "")).slice(0, 4000),
+      });
+    } catch (err) {
+      if (isDuplicateKey(err)) return "duplicate";
+      throw err;
+    }
+  } else {
+    await db.insert(whatsappMessages).values({
+      phone,
+      direction: "in",
+      kind: "text",
+      body: (args.text ?? args.replyId ?? "").slice(0, 4000),
+    });
+  }
+
+  const rows = await db.select({ key: settings.key, value: settings.value }).from(settings);
+  const wa = toWhatsappSettings(rows);
+  const ordering = toOrderingSettings(rows);
+  const business = toBusinessSettings(rows);
+  const env: BotEnv = {
+    wa,
+    businessName: business.businessName,
+    businessPhone: business.businessPhone,
+    prepNoticeMinutes: ordering.prepNoticeMinutes,
+    minOrderKobo: ordering.minOrderKobo,
+    menu: [],
+    origin: args.origin,
+  };
+
+  const text = (args.text ?? "").trim();
+  const lower = text.toLowerCase();
+  const replyId = args.replyId ?? "";
+
+  // ── Opt-out / opt-in — honored before anything else, even when closed ──
+  const [optout] = await db
+    .select()
+    .from(whatsappOptouts)
+    .where(eq(whatsappOptouts.phone, phone))
+    .limit(1);
+  if (optout) {
+    if (lower === "start" || lower === "unstop") {
+      await db.delete(whatsappOptouts).where(eq(whatsappOptouts.phone, phone));
+      await reply(db, wa, phone, {
+        type: "text",
+        body: `Welcome back! ✅ You'll hear from us again. Type MENU to start an order.`,
+      });
+      return "optin";
+    }
+    return "opted-out";
+  }
+  if (lower === "stop" || lower === "unsubscribe") {
+    await db
+      .insert(whatsappOptouts)
+      .values({ phone })
+      .onDuplicateKeyUpdate({ set: { phone } });
+    await deleteSession(db, phone);
+    await reply(db, wa, phone, {
+      type: "text",
+      body: `Done — no more messages from us 👋 (Send START anytime to opt back in.)`,
+    });
+    return "optout";
+  }
+
+  // ── Channel gate ──
+  if (!ordering.enabled || !ordering.whatsappEnabled) {
+    await reply(db, wa, phone, {
+      type: "text",
+      body: `Thanks for messaging ${business.businessName}! Online ordering is closed right now — please call ${business.businessPhone || "us"} and we'll sort you out. 🙏`,
+    });
+    return "closed";
+  }
+
+  env.menu = await loadPublicMenu(db);
+
+  // ── Session (30-min sliding expiry; expired carts start fresh) ──
+  const loaded = await loadSession(db, phone);
+  let session: Session = loaded.session ?? {
+    id: 0,
+    phone,
+    state: "start",
+    cart: [],
+    ctx: { profileName: args.profileName },
+    needsStaff: false,
+  };
+  if (args.profileName) session.ctx.profileName = args.profileName;
+  // session.id is 0 for a brand-new row — persist + reload so the checkout
+  // idempotency key (wa-{phone}-{session.id}) is stable for this cart.
+  if (session.id === 0) {
+    await saveSession(db, phone, session.state, session.cart, session.ctx, session.needsStaff);
+    const fresh = await loadSession(db, phone);
+    if (fresh.session) session = fresh.session;
+  }
+
+  if (loaded.expired) {
+    await reply(db, wa, phone, {
+      type: "text",
+      body: `Your previous cart timed out after 30 minutes, so we're starting fresh 🔄`,
+    });
+  }
+
+  const finish = async (outcome: string): Promise<string> => {
+    await saveSession(db, phone, session.state, session.cart, session.ctx, session.needsStaff);
+    return outcome;
+  };
+
+  // ── Interactive replies (button/list taps) ──
+  if (replyId) {
+    if (replyId.startsWith("cat_")) {
+      await sendItems(db, env, session, Number(replyId.slice(4)), 0);
+      return finish("items");
+    }
+    if (replyId.startsWith("page_")) {
+      const [, catId, page] = replyId.split("_");
+      await sendItems(db, env, session, Number(catId), Number(page));
+      return finish("items-page");
+    }
+    if (replyId.startsWith("item_")) {
+      const itemId = Number(replyId.slice(5));
+      const item = findItem(env.menu, itemId);
+      if (!item) {
+        await reply(db, wa, phone, {
+          type: "text",
+          body: `That item isn't available right now 🙏 — type MENU to see what's cooking.`,
+        });
+        return finish("item-gone");
+      }
+      session.ctx = { ...session.ctx, itemId, groupIdx: 0, chosen: [] };
+      if (item.modifierGroups.length === 0) {
+        await sendQty(db, env, session);
+        return finish("qty");
+      }
+      await sendModifierGroup(db, env, session);
+      return finish("modifiers");
+    }
+    if (replyId.startsWith("mod_") || replyId === "moddone") {
+      const item = findItem(env.menu, session.ctx.itemId ?? -1);
+      const group = item?.modifierGroups[session.ctx.groupIdx ?? 0];
+      if (!item || !group) {
+        await sendCategories(db, env, session);
+        return finish("lost-item");
+      }
+      const chosen = new Set(session.ctx.chosen ?? []);
+      if (replyId !== "moddone") {
+        const optionId = Number(replyId.slice(4));
+        const option = group.options.find((o) => o.id === optionId);
+        if (!option) {
+          await sendModifierGroup(db, env, session);
+          return finish("bad-option");
+        }
+        if (group.selectionType === "single") {
+          for (const o of group.options) chosen.delete(o.id);
+          chosen.add(optionId);
+          session.ctx.chosen = [...chosen];
+          session.ctx.groupIdx = (session.ctx.groupIdx ?? 0) + 1;
+          await sendModifierGroup(db, env, session);
+          return finish("mod-single");
+        }
+        if (chosen.has(optionId)) chosen.delete(optionId);
+        else chosen.add(optionId);
+        session.ctx.chosen = [...chosen];
+        await sendModifierGroup(db, env, session);
+        return finish("mod-toggle");
+      }
+      // moddone
+      if (group.required && !group.options.some((o) => chosen.has(o.id))) {
+        await reply(db, wa, phone, {
+          type: "text",
+          body: `“${group.name}” needs at least one choice 🙏 — tap one above.`,
+        });
+        return finish("mod-required");
+      }
+      session.ctx.groupIdx = (session.ctx.groupIdx ?? 0) + 1;
+      await sendModifierGroup(db, env, session);
+      return finish("mod-done");
+    }
+    if (replyId.startsWith("qty_")) {
+      const qty = Math.max(1, Math.min(99, Number(replyId.slice(4)) || 1));
+      const itemId = session.ctx.itemId ?? -1;
+      if (!findItem(env.menu, itemId)) {
+        await sendCategories(db, env, session);
+        return finish("lost-item");
+      }
+      const line: OrderLineInput = { itemId, quantity: qty, optionIds: session.ctx.chosen ?? [] };
+      const key = cartLineKey(line);
+      const existing = session.cart.find((l) => cartLineKey(l) === key);
+      if (existing) existing.quantity = Math.min(99, existing.quantity + qty);
+      else session.cart.push(line);
+      session.ctx = { profileName: session.ctx.profileName };
+      await sendCart(db, env, session, `Added ${qty}× ${findItem(env.menu, itemId)?.name ?? "item"} ✅`);
+      return finish("added");
+    }
+    if (replyId === "addmore") {
+      await sendCategories(db, env, session);
+      return finish("more");
+    }
+    if (replyId === "clearcart") {
+      session.cart = [];
+      session.state = "menu";
+      await reply(db, wa, phone, { type: "text", body: `Cart cleared 🧹 — type MENU to start again.` });
+      return finish("cleared");
+    }
+    if (replyId === "checkout") {
+      if (session.cart.length === 0) {
+        await sendCart(db, env, session);
+        return finish("empty-checkout");
+      }
+      await sendAskName(db, env, session);
+      return finish("ask-name");
+    }
+    if (replyId === "name_default") {
+      session.ctx.name = session.ctx.profileName ?? "WhatsApp customer";
+      await sendConfirm(db, env, session);
+      return finish("confirm");
+    }
+    if (replyId === "confirm") {
+      if (session.state !== "confirm") {
+        await sendCategories(db, env, session);
+        return finish("stale-confirm");
+      }
+      await placeOrderFromSession(db, env, session);
+      return "ordered"; // session retired inside placeOrderFromSession
+    }
+    if (replyId === "cancel") {
+      session.state = "cart";
+      await sendCart(db, env, session, "No problem — order cancelled before it reached the kitchen.");
+      return finish("cancelled-checkout");
+    }
+    await sendHelp(db, env, phone);
+    return finish("unknown-reply");
+  }
+
+  // ── Text commands (work in every state) ──
+  if (lower === "menu" || lower === "order" || lower === "food") {
+    await sendCategories(db, env, session);
+    return finish("menu");
+  }
+  if (lower === "cart" || lower === "basket") {
+    await sendCart(db, env, session);
+    return finish("cart");
+  }
+  if (lower === "checkout") {
+    if (session.cart.length === 0) await sendCart(db, env, session);
+    else await sendAskName(db, env, session);
+    return finish("checkout");
+  }
+  if (lower === "help" || lower === "?") {
+    await sendHelp(db, env, phone);
+    return finish("help");
+  }
+  if (["human", "staff", "agent", "person", "talk to staff", "call me"].includes(lower)) {
+    session.needsStaff = true;
+    await reply(db, wa, phone, {
+      type: "text",
+      body:
+        `No problem — I've flagged your chat for the team 🙋 ` +
+        `Someone will reach out shortly.${env.businessPhone ? ` In a hurry? Call ${env.businessPhone}.` : ""}`,
+    });
+    return finish("needs-staff");
+  }
+  const statusMatch = lower.match(/^status\s+(\S+)$/) ?? lower.match(/^(ord-\d{1,10})$/);
+  if (statusMatch) {
+    await sendStatus(db, env, phone, statusMatch[1]);
+    return finish("status");
+  }
+  if (["hi", "hello", "hey", "start", "good morning", "good afternoon", "good evening"].includes(lower)) {
+    await reply(db, wa, phone, { type: "text", body: wa.welcomeText });
+    await sendCategories(db, env, session);
+    return finish("welcome");
+  }
+
+  // ── State-dependent text ──
+  if (session.state === "checkout_name") {
+    if (text.length < 2 || text.length > 120) {
+      await reply(db, wa, phone, {
+        type: "text",
+        body: `That name doesn't look right — reply with the name for the order (2–120 characters).`,
+      });
+      return finish("bad-name");
+    }
+    session.ctx.name = text;
+    await sendConfirm(db, env, session);
+    return finish("confirm");
+  }
+  if (session.state === "qty" && /^\d{1,2}$/.test(lower)) {
+    const qty = Math.max(1, Math.min(99, Number(lower)));
+    const itemId = session.ctx.itemId ?? -1;
+    if (findItem(env.menu, itemId)) {
+      const line: OrderLineInput = { itemId, quantity: qty, optionIds: session.ctx.chosen ?? [] };
+      const key = cartLineKey(line);
+      const existing = session.cart.find((l) => cartLineKey(l) === key);
+      if (existing) existing.quantity = Math.min(99, existing.quantity + qty);
+      else session.cart.push(line);
+      session.ctx = { profileName: session.ctx.profileName };
+      await sendCart(db, env, session, `Added ${qty}× ${findItem(env.menu, itemId)?.name ?? "item"} ✅`);
+      return finish("added");
+    }
+  }
+  // Ordinal / name matching against the last list we showed.
+  if ((session.state === "menu" || session.state === "items") && session.ctx.shownIds?.length) {
+    const ids = session.ctx.shownIds;
+    let picked: number | null = null;
+    if (/^\d{1,2}$/.test(lower)) {
+      const n = Number(lower);
+      if (n >= 1 && n <= ids.length) picked = ids[n - 1];
+    }
+    if (session.state === "menu") {
+      const match = env.menu.find(
+        (c) => c.id === picked || c.name.toLowerCase() === lower,
+      );
+      if (match) {
+        await sendItems(db, env, session, match.id, 0);
+        return finish("items");
+      }
+    } else {
+      const cat = findCategory(env.menu, session.ctx.catId ?? -1);
+      const match = cat?.items.find(
+        (it) => it.id === picked || it.name.toLowerCase() === lower,
+      );
+      if (match) {
+        session.ctx = { ...session.ctx, itemId: match.id, groupIdx: 0, chosen: [] };
+        if (match.modifierGroups.length === 0) await sendQty(db, env, session);
+        else await sendModifierGroup(db, env, session);
+        return finish("item");
+      }
+    }
+  }
+
+  // ── Never a dead end ──
+  await sendHelp(db, env, phone);
+  return finish("unknown");
+}
+
+/** Did this phone ever have a session row? (for the "cart expired" note) */
+async function sendAskName(db: Db, env: BotEnv, session: Session): Promise<void> {
+  session.state = "checkout_name";
+  const profileName = session.ctx.profileName;
+  const msg: OutboundMessage = profileName
+    ? {
+        type: "buttons",
+        body: `Almost done! What name should the kitchen call out for this order?\n\nTap below to use *${profileName}*, or reply with a different name.`,
+        buttons: [{ id: "name_default", title: `Use ${profileName.slice(0, 12)}` }],
+      }
+    : {
+        type: "text",
+        body: `Almost done! What name should the kitchen call out for this order?`,
+      };
+  await reply(db, env.wa, session.phone, msg);
+}
+
+// ---------------------------------------------------------------------------
+// Staff-side status notifications (called from orders.advance / orders.cancel)
+// ---------------------------------------------------------------------------
+
+export async function notifyWhatsAppOrderStatus(
+  db: Db,
+  args: { orderId: number; event: "preparing" | "ready" | "cancelled"; reason?: string },
+): Promise<void> {
+  try {
+    const [order] = await db
+      .select({
+        orderNo: orders.orderNo,
+        source: orders.source,
+        customerPhone: orders.customerPhone,
+      })
+      .from(orders)
+      .where(eq(orders.id, args.orderId))
+      .limit(1);
+    if (!order || order.source !== "whatsapp" || !order.customerPhone) return;
+    const phone = normalizeWaPhone(order.customerPhone);
+
+    // Opt-out honored on outbound too — STOP means silence.
+    const [optout] = await db
+      .select()
+      .from(whatsappOptouts)
+      .where(eq(whatsappOptouts.phone, phone))
+      .limit(1);
+    if (optout) return;
+
+    const rows = await db.select({ key: settings.key, value: settings.value }).from(settings);
+    const wa = toWhatsappSettings(rows);
+    const body =
+      args.event === "preparing"
+        ? `👨‍🍳 Good news — the kitchen just started on order *${order.orderNo}*!`
+        : args.event === "ready"
+          ? `✅ Order *${order.orderNo}* is READY for pickup — come on over!`
+          : `❌ Order *${order.orderNo}* was cancelled${args.reason ? ` (${args.reason})` : ""}. Sorry — call us if this looks wrong.`;
+    await db.insert(whatsappMessages).values({
+      phone,
+      direction: "out",
+      kind: "notification",
+      body,
+    });
+    if (!whatsappIsLive(wa)) return;
+    try {
+      await sendMessage(wa.accessToken, wa.phoneNumberId, phone, { type: "text", body });
+    } catch (err) {
+      log.error("whatsapp status notify failed", { orderNo: order.orderNo, err: String(err) });
+    }
+  } catch (err) {
+    // Notifications are best-effort: never let them break the kitchen board.
+    log.error("whatsapp notify wrapper failed", { orderId: args.orderId, err: String(err) });
+  }
+}
+
+/** Latest WhatsApp conversations for the Settings log viewer. */
+export async function recentMessages(db: Db, limit: number) {
+  return db
+    .select()
+    .from(whatsappMessages)
+    .orderBy(desc(whatsappMessages.id))
+    .limit(limit);
+}
+
+export async function pendingHelpRequests(db: Db) {
+  return db
+    .select({
+      id: whatsappSessions.id,
+      phone: whatsappSessions.phone,
+      updatedAt: whatsappSessions.updatedAt,
+    })
+    .from(whatsappSessions)
+    .where(sql`${whatsappSessions.needsStaff}`)
+    .orderBy(desc(whatsappSessions.updatedAt))
+    .limit(20);
+}

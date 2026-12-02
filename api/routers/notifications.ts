@@ -2,7 +2,7 @@ import { desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { authedProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
-import { expenses, orderItems, orders, stockItems, users } from "@db/schema";
+import { expenses, orderItems, orders, stockItems, users, whatsappSessions } from "@db/schema";
 import { roleHas } from "../permissions";
 import type { StaffRole } from "@contracts/roles";
 
@@ -93,6 +93,21 @@ export const notificationsRouter = createRouter({
           .limit(20)
       : [];
 
+    // WhatsApp customers who tapped "talk to staff" (v44) — flagged sessions
+    // stay here until someone marks them handled in Settings → WhatsApp.
+    const whatsappHelpRows = canOrders
+      ? await db
+          .select({
+            id: whatsappSessions.id,
+            phone: whatsappSessions.phone,
+            updatedAt: whatsappSessions.updatedAt,
+          })
+          .from(whatsappSessions)
+          .where(sql`${whatsappSessions.needsStaff}`)
+          .orderBy(desc(whatsappSessions.updatedAt))
+          .limit(10)
+      : [];
+
     return {
       now: new Date().toISOString(),
       orders: orderRows.map((r) => {
@@ -125,6 +140,11 @@ export const notificationsRouter = createRouter({
         unit: r.unit,
         quantityMilli: r.quantityMilli,
         lowStockAtMilli: r.lowStockAtMilli ?? 0,
+      })),
+      whatsappHelp: whatsappHelpRows.map((r) => ({
+        sessionId: r.id,
+        phone: r.phone,
+        updatedAt: r.updatedAt.toISOString(),
       })),
     };
   }),

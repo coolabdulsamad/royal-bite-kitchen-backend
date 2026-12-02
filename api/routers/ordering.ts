@@ -1,13 +1,16 @@
 import { z } from "zod";
+import { desc, eq, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { permProcedure, superadminProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
-import { settings } from "@db/schema";
+import { settings, whatsappMessages, whatsappSessions } from "@db/schema";
 import {
   maskSecret,
   paystackIsLive,
   toOrderingSettings,
   toPaystackSettings,
+  toWhatsappSettings,
+  whatsappIsLive,
   type SettingKey,
 } from "@contracts/settings";
 import { formatNaira } from "@contracts/money";
@@ -146,5 +149,167 @@ export const orderingRouter = createRouter({
         hasSecret: paystack.secretKey.length > 0,
         live: paystackIsLive(paystack),
       };
+    }),
+
+  /**
+   * WhatsApp bot configuration (v44 / Phase 5) — SUPERADMIN ONLY. The access
+   * token and app secret are write-only: reads return them masked (last 4),
+   * and saving an empty/blank field keeps the stored value so the form can
+   * be submitted safely (same pattern as the Paystack keys).
+   */
+  whatsappSettings: superadminProcedure.query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({ key: settings.key, value: settings.value })
+      .from(settings);
+    const wa = toWhatsappSettings(rows);
+    return {
+      phoneNumberId: wa.phoneNumberId,
+      businessNumber: wa.businessNumber,
+      verifyToken: wa.verifyToken,
+      welcomeText: wa.welcomeText,
+      accessTokenMasked: maskSecret(wa.accessToken),
+      appSecretMasked: maskSecret(wa.appSecret),
+      hasAccessToken: wa.accessToken.length > 0,
+      hasAppSecret: wa.appSecret.length > 0,
+      /** Live = real Meta credentials stored; otherwise the bot log is the outbox. */
+      live: whatsappIsLive(wa),
+    };
+  }),
+
+  updateWhatsapp: superadminProcedure
+    .input(
+      z.object({
+        phoneNumberId: z.string().trim().max(40),
+        businessNumber: z.string().trim().max(40),
+        verifyToken: z.string().trim().max(120),
+        welcomeText: z.string().trim().min(10).max(500),
+        /** Blank = keep the stored secret (masked form round-trip safe). */
+        accessToken: z.string().trim().max(300).optional().default(""),
+        appSecret: z.string().trim().max(120).optional().default(""),
+        clearAccessToken: z.boolean().optional().default(false),
+        clearAppSecret: z.boolean().optional().default(false),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const pairs: [SettingKey, string][] = [
+        ["whatsapp_phone_number_id", input.phoneNumberId],
+        ["whatsapp_business_number", input.businessNumber],
+        ["whatsapp_verify_token", input.verifyToken],
+        ["whatsapp_welcome_text", input.welcomeText],
+      ];
+      const notes: string[] = [];
+      if (input.clearAccessToken) {
+        pairs.push(["whatsapp_access_token", ""]);
+        notes.push("access token REMOVED");
+      } else if (input.accessToken.length > 0) {
+        pairs.push(["whatsapp_access_token", input.accessToken]);
+        notes.push("access token updated");
+      }
+      if (input.clearAppSecret) {
+        pairs.push(["whatsapp_app_secret", ""]);
+        notes.push("app secret REMOVED");
+      } else if (input.appSecret.length > 0) {
+        pairs.push(["whatsapp_app_secret", input.appSecret]);
+        notes.push("app secret updated");
+      }
+      for (const [key, value] of pairs) {
+        await db
+          .insert(settings)
+          .values({ key, value, updatedById: ctx.staff.sub })
+          .onDuplicateKeyUpdate({ set: { value, updatedById: ctx.staff.sub } });
+      }
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.whatsapp",
+        entityType: "settings",
+        detail: `WhatsApp bot settings updated${notes.length ? ` — ${notes.join(", ")}` : ""}`,
+      });
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const wa = toWhatsappSettings(rows);
+      return {
+        phoneNumberId: wa.phoneNumberId,
+        businessNumber: wa.businessNumber,
+        verifyToken: wa.verifyToken,
+        welcomeText: wa.welcomeText,
+        accessTokenMasked: maskSecret(wa.accessToken),
+        appSecretMasked: maskSecret(wa.appSecret),
+        hasAccessToken: wa.accessToken.length > 0,
+        hasAppSecret: wa.appSecret.length > 0,
+        live: whatsappIsLive(wa),
+      };
+    }),
+
+  /**
+   * WhatsApp conversation log + open "talk to staff" flags — the staff-side
+   * window into the bot. In dev mode this log IS the outbox (replies are
+   * recorded here instead of going to Meta).
+   */
+  whatsappLog: permProcedure("ordering", "view")
+    .input(
+      z
+        .object({
+          phone: z.string().trim().max(20).nullish(),
+          limit: z.number().int().min(1).max(200).nullish(),
+        })
+        .nullish(),
+    )
+    .query(async ({ input }) => {
+      const db = getDb();
+      const limit = input?.limit ?? 60;
+      const phone = input?.phone ? input.phone.replace(/\D/g, "") : "";
+      const messageRows = await db
+        .select()
+        .from(whatsappMessages)
+        .where(phone ? eq(whatsappMessages.phone, phone) : undefined)
+        .orderBy(desc(whatsappMessages.id))
+        .limit(limit);
+      const helpRows = await db
+        .select({
+          id: whatsappSessions.id,
+          phone: whatsappSessions.phone,
+          updatedAt: whatsappSessions.updatedAt,
+        })
+        .from(whatsappSessions)
+        .where(sql`${whatsappSessions.needsStaff}`)
+        .orderBy(desc(whatsappSessions.updatedAt))
+        .limit(20);
+      return {
+        messages: messageRows.map((m) => ({
+          id: m.id,
+          phone: m.phone,
+          direction: m.direction,
+          kind: m.kind,
+          body: m.body,
+          createdAt: m.createdAt.toISOString(),
+        })),
+        helpRequests: helpRows.map((h) => ({
+          sessionId: h.id,
+          phone: h.phone,
+          updatedAt: h.updatedAt.toISOString(),
+        })),
+      };
+    }),
+
+  /** Mark a "talk to staff" flag handled (staff called/messaged back). */
+  resolveWhatsappHelp: permProcedure("ordering", "manage")
+    .input(z.object({ sessionId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      await db
+        .update(whatsappSessions)
+        .set({ needsStaff: false })
+        .where(eq(whatsappSessions.id, input.sessionId));
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.whatsapp_help",
+        entityType: "whatsapp_session",
+        entityId: input.sessionId,
+        detail: "Talk-to-staff request marked handled",
+      });
+      return { ok: true as const };
     }),
 });
