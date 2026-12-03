@@ -34,6 +34,13 @@ export const SETTING_KEYS = [
   "whatsapp_verify_token",
   "whatsapp_business_number",
   "whatsapp_welcome_text",
+  // ------------------------------------------------- more payments (v49)
+  "bank_transfer_enabled",
+  "bank_transfer_bank_name",
+  "bank_transfer_account_number",
+  "bank_transfer_account_name",
+  // ------------------------------------------------- social sign-in (v49)
+  "google_client_id",
 ] as const;
 
 export type SettingKey = (typeof SETTING_KEYS)[number];
@@ -53,6 +60,13 @@ export const SUPERADMIN_SETTING_KEYS: readonly SettingKey[] = [
   "whatsapp_verify_token",
   "whatsapp_business_number",
   "whatsapp_welcome_text",
+  // Bank-transfer details shown to customers — superadmin only (v49).
+  "bank_transfer_enabled",
+  "bank_transfer_bank_name",
+  "bank_transfer_account_number",
+  "bank_transfer_account_name",
+  // Google sign-in client id — public by nature, but superadmin-managed (v49).
+  "google_client_id",
 ];
 
 export interface BusinessSettings {
@@ -112,6 +126,11 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   whatsapp_verify_token: "WhatsApp webhook verify token",
   whatsapp_business_number: "WhatsApp business number",
   whatsapp_welcome_text: "WhatsApp welcome message",
+  bank_transfer_enabled: "Bank transfer payments",
+  bank_transfer_bank_name: "Bank name",
+  bank_transfer_account_number: "Account number",
+  bank_transfer_account_name: "Account name",
+  google_client_id: "Google sign-in client ID",
 };
 
 /** Online-ordering configuration (public web shop + WhatsApp channels). */
@@ -329,6 +348,57 @@ export function toWhatsappSettings(
  */
 export function whatsappIsLive(s: WhatsAppSettings): boolean {
   return s.accessToken.length > 0 && s.phoneNumberId.length > 0;
+}
+
+/** Manual bank-transfer payment details shown at checkout (v49). */
+export interface BankTransferSettings {
+  /** Master switch — the shop only offers "Bank transfer" when this is on. */
+  enabled: boolean;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+}
+
+export const DEFAULT_BANK_TRANSFER_SETTINGS: BankTransferSettings = {
+  enabled: false,
+  bankName: "",
+  accountNumber: "",
+  accountName: "",
+};
+
+/** Parse bank-transfer settings out of raw settings rows. */
+export function toBankTransferSettings(
+  rows: { key: string; value: string }[],
+): BankTransferSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    enabled: map.get("bank_transfer_enabled") === "true",
+    bankName: (map.get("bank_transfer_bank_name") ?? "").trim().slice(0, 80),
+    accountNumber: (map.get("bank_transfer_account_number") ?? "").trim().slice(0, 20),
+    accountName: (map.get("bank_transfer_account_name") ?? "").trim().slice(0, 120),
+  };
+}
+
+/** The transfer option is only offered when the details are complete. */
+export function bankTransferIsReady(s: BankTransferSettings): boolean {
+  return s.enabled && s.bankName.length > 0 && s.accountNumber.length >= 8;
+}
+
+/** Google sign-in (v49) — the client id is public; users sign in via Google. */
+export interface GoogleAuthSettings {
+  /** OAuth web client id from Google Cloud Console (public by design). */
+  clientId: string;
+}
+
+export function toGoogleAuthSettings(
+  rows: { key: string; value: string }[],
+): GoogleAuthSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return { clientId: (map.get("google_client_id") ?? "").trim().slice(0, 200) };
+}
+
+export function googleAuthIsLive(s: GoogleAuthSettings): boolean {
+  return s.clientId.includes(".apps.googleusercontent.com");
 }
 
 /** Mask a stored secret for admin display: keep the last 4 characters. */

@@ -6,8 +6,12 @@ import { permProcedure, superadminProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
 import { settings, whatsappMessages, whatsappSessions } from "@db/schema";
 import {
+  bankTransferIsReady,
+  googleAuthIsLive,
   maskSecret,
   paystackIsLive,
+  toBankTransferSettings,
+  toGoogleAuthSettings,
   toOrderingSettings,
   toPaystackSettings,
   toWhatsappSettings,
@@ -219,6 +223,107 @@ export const orderingRouter = createRouter({
         hasSecret: paystack.secretKey.length > 0,
         live: paystackIsLive(paystack),
       };
+    }),
+
+  /**
+   * Manual bank-transfer details (v49) — SUPERADMIN ONLY. These are shown to
+   * customers at checkout, so they're plain text (not secrets).
+   */
+  bankTransferSettings: superadminProcedure.query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({ key: settings.key, value: settings.value })
+      .from(settings);
+    const transfer = toBankTransferSettings(rows);
+    return { ...transfer, ready: bankTransferIsReady(transfer) };
+  }),
+
+  updateBankTransfer: superadminProcedure
+    .input(
+      z.object({
+        enabled: z.boolean(),
+        bankName: z.string().trim().max(80),
+        accountNumber: z.string().trim().max(20),
+        accountName: z.string().trim().max(120),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (
+        input.enabled &&
+        (input.bankName.length < 2 ||
+          input.accountNumber.length < 8 ||
+          input.accountName.length < 2)
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Fill in the bank name, account number and account name to enable transfers",
+        });
+      }
+      const db = getDb();
+      const pairs: [SettingKey, string][] = [
+        ["bank_transfer_enabled", input.enabled ? "true" : "false"],
+        ["bank_transfer_bank_name", input.bankName],
+        ["bank_transfer_account_number", input.accountNumber.replace(/\s/g, "")],
+        ["bank_transfer_account_name", input.accountName],
+      ];
+      for (const [key, value] of pairs) {
+        await db
+          .insert(settings)
+          .values({ key, value, updatedById: ctx.staff.sub })
+          .onDuplicateKeyUpdate({ set: { value, updatedById: ctx.staff.sub } });
+      }
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.bank_transfer",
+        entityType: "settings",
+        detail: `Bank transfer ${input.enabled ? "ENABLED" : "disabled"} — ${input.bankName} ${input.accountNumber}`,
+      });
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const transfer = toBankTransferSettings(rows);
+      return { ...transfer, ready: bankTransferIsReady(transfer) };
+    }),
+
+  /**
+   * Google sign-in client id (v49) — SUPERADMIN ONLY. The web client id is
+   * public by design (it ships in the page); storing it here lets the shop
+   * render the Google button only once OAuth is configured.
+   */
+  googleAuthSettings: superadminProcedure.query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({ key: settings.key, value: settings.value })
+      .from(settings);
+    const google = toGoogleAuthSettings(rows);
+    return { clientId: google.clientId, live: googleAuthIsLive(google) };
+  }),
+
+  updateGoogleAuth: superadminProcedure
+    .input(z.object({ clientId: z.string().trim().max(200) }))
+    .mutation(async ({ ctx, input }) => {
+      if (input.clientId && !input.clientId.includes(".apps.googleusercontent.com")) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That doesn't look like a Google OAuth client id (…apps.googleusercontent.com)",
+        });
+      }
+      const db = getDb();
+      await db
+        .insert(settings)
+        .values({ key: "google_client_id", value: input.clientId, updatedById: ctx.staff.sub })
+        .onDuplicateKeyUpdate({
+          set: { value: input.clientId, updatedById: ctx.staff.sub },
+        });
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.google_auth",
+        entityType: "settings",
+        detail: input.clientId
+          ? "Google sign-in client id saved"
+          : "Google sign-in client id removed",
+      });
+      return { clientId: input.clientId, live: googleAuthIsLive({ clientId: input.clientId }) };
     }),
 
   /**

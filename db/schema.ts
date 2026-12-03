@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   date,
+  double,
   index,
   int,
   mysqlEnum,
@@ -195,6 +196,11 @@ export const customers = mysqlTable("customers", {
   referralSource: varchar("referral_source", { length: 80 }),
   /** Outstanding credit in kobo (goods taken, not yet paid for). */
   creditBalanceKobo: int("credit_balance_kobo").notNull().default(0),
+  // ── Self-service account credentials (v49) — phone OTP stays available ──
+  /** scrypt hash for email+password sign-in; null = password never set. */
+  passwordHash: varchar("password_hash", { length: 255 }),
+  /** Google account subject — stable id from the ID token (unique). */
+  googleSub: varchar("google_sub", { length: 64 }).unique(),
   active: boolean("active").notNull().default(true),
   createdById: bigint("created_by_id", { mode: "number", unsigned: true }).references(
     () => users.id,
@@ -237,6 +243,13 @@ export const customerAddresses = mysqlTable(
     label: varchar("label", { length: 40 }).notNull().default("Home"),
     address: varchar("address", { length: 255 }).notNull(),
     area: varchar("area", { length: 80 }),
+    /** Map pin picked by the customer (v49) — helps the rider find the door. */
+    lat: double("lat"),
+    lng: double("lng"),
+    /** Rider notes — "call when you arrive", gate code, landmark… */
+    notes: varchar("notes", { length: 255 }),
+    /** The customer's preferred address — preselected at checkout. */
+    isDefault: boolean("is_default").notNull().default(false),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (table) => [index("customer_addresses_customer_idx").on(table.customerId)],
