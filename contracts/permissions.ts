@@ -72,6 +72,12 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, PermissionMap> = {
     customers: M,
     drawer: M,
   },
+  // Delivery driver: sees ONLY their own deliveries (server scopes
+  // orders.list by riderId) and moves them ready→delivering→delivered
+  // through role-checked rider endpoints — no manage power over the board.
+  rider: {
+    orders: V,
+  },
   accountant: {
     sales: V,
     salesAll: V,

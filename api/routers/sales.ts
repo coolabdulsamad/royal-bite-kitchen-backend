@@ -160,6 +160,7 @@ export const salesRouter = createRouter({
           })),
           subtotalKobo: existing.subtotalKobo,
           discountKobo: existing.discountKobo,
+          deliveryFeeKobo: existing.deliveryFeeKobo,
           totalKobo: existing.totalKobo,
           customerId: existing.customerId,
           customerName,
@@ -191,6 +192,8 @@ export const salesRouter = createRouter({
         lineTotalKobo: number;
       }>;
       let subtotalKobo: number;
+      /** Own-delivery fee on a web/WhatsApp order paid at the till (v45). */
+      let deliveryFeeKobo = 0;
       if (input.orderId !== undefined) {
         const [ord] = await db
           .select({
@@ -198,6 +201,7 @@ export const salesRouter = createRouter({
             status: orders.status,
             saleId: orders.saleId,
             source: orders.source,
+            deliveryFeeKobo: orders.deliveryFeeKobo,
           })
           .from(orders)
           .where(eq(orders.id, input.orderId))
@@ -205,7 +209,7 @@ export const salesRouter = createRouter({
         if (!ord) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
         }
-        if (ord.source !== "pos") {
+        if (ord.source === "glovo" || ord.source === "chowdeck") {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message:
@@ -245,6 +249,7 @@ export const salesRouter = createRouter({
           lineTotalKobo: l.lineTotalKobo,
         }));
         subtotalKobo = pricedLines.reduce((s, l) => s + l.lineTotalKobo, 0);
+        deliveryFeeKobo = ord.deliveryFeeKobo ?? 0;
       } else {
         if (input.items.length === 0) {
           throw new TRPCError({
@@ -283,7 +288,7 @@ export const salesRouter = createRouter({
         }
         if (discountKobo > subtotalKobo) discountKobo = subtotalKobo;
       }
-      const totalKobo = subtotalKobo - discountKobo;
+      const totalKobo = subtotalKobo - discountKobo + deliveryFeeKobo;
 
       // ------------------------------------------------------------ payments
       const payments = input.payments.map((p) => ({
@@ -430,6 +435,7 @@ export const salesRouter = createRouter({
               staffId: ctx.staff.sub,
               subtotalKobo,
               discountKobo,
+              deliveryFeeKobo,
               totalKobo,
               soldAt,
               clientRef: input.clientRef ?? null,
@@ -509,7 +515,7 @@ export const salesRouter = createRouter({
             const [orderUpdate] = await tx
               .update(orders)
               .set({
-                status: sql<OrderStatus>`IF(${orders.status} = 'served', 'completed', ${orders.status})`,
+                status: sql<OrderStatus>`IF(${orders.status} IN ('served', 'delivered'), 'completed', ${orders.status})`,
                 saleId: saleRow.id,
                 updatedAt: new Date(),
               })
@@ -547,6 +553,8 @@ export const salesRouter = createRouter({
           lines: pricedLines,
           subtotalKobo,
           discountKobo,
+          /** Own-delivery fee — lets the receipt show it right after payment. */
+          deliveryFeeKobo,
           totalKobo,
           customerId: input.customerId ?? null,
           customerName,
@@ -808,6 +816,7 @@ export const salesRouter = createRouter({
         })),
         subtotalKobo: sale.subtotalKobo,
         discountKobo: sale.discountKobo,
+        deliveryFeeKobo: sale.deliveryFeeKobo,
         totalKobo: sale.totalKobo,
         customerId: sale.customerId,
         customerName,
@@ -902,6 +911,7 @@ export const salesRouter = createRouter({
         linkedOrder &&
         (linkedOrder.source === "web" || linkedOrder.source === "whatsapp") &&
         linkedOrder.status !== "served" &&
+        linkedOrder.status !== "delivered" &&
         linkedOrder.status !== "completed" &&
         linkedOrder.status !== "cancelled"
       ) {

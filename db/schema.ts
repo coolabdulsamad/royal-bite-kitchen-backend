@@ -221,6 +221,29 @@ export const customerPayments = mysqlTable("customer_payments", {
 export type Customer = typeof customers.$inferSelect;
 export type CustomerPayment = typeof customerPayments.$inferSelect;
 
+/**
+ * Saved delivery addresses (v45 / Phase 6) — a signed-in customer's address
+ * book. `area` is the free-text part of town used to pre-select a delivery
+ * zone; the full address goes on the order and the kitchen ticket.
+ */
+export const customerAddresses = mysqlTable(
+  "customer_addresses",
+  {
+    id: serial("id").primaryKey(),
+    customerId: bigint("customer_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => customers.id),
+    /** "Home", "Office" — customer's own short label. */
+    label: varchar("label", { length: 40 }).notNull().default("Home"),
+    address: varchar("address", { length: 255 }).notNull(),
+    area: varchar("area", { length: 80 }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("customer_addresses_customer_idx").on(table.customerId)],
+);
+
+export type CustomerAddress = typeof customerAddresses.$inferSelect;
+
 // ---------------------------------------------------------------------------
 // Stock — ingredients & supplies. Quantities are integer MILLI-UNITS
 // (1 unit = 1000) so 2.5 kg stays exact without float errors. Every change
@@ -283,6 +306,8 @@ export const sales = mysqlTable("sales", {
     .references(() => users.id),
   subtotalKobo: int("subtotal_kobo").notNull(),
   discountKobo: int("discount_kobo").notNull().default(0),
+  /** Delivery fee on own-delivery order payments (v45) — revenue, not an item. */
+  deliveryFeeKobo: int("delivery_fee_kobo").notNull().default(0),
   totalKobo: int("total_kobo").notNull(),
   status: mysqlEnum("status", ["completed", "held", "returned"])
     .notNull()
@@ -590,6 +615,8 @@ export const orders = mysqlTable(
       "placed",
       "preparing",
       "ready",
+      "delivering",
+      "delivered",
       "served",
       "completed",
       "cancelled",
@@ -632,12 +659,31 @@ export const orders = mysqlTable(
     customerName: varchar("customer_name", { length: 120 }),
     customerPhone: varchar("customer_phone", { length: 40 }),
     deliveryAddress: varchar("delivery_address", { length: 255 }),
+    // ------------------------------------- own delivery (v45 / Phase 6)
+    /** How the food reaches the customer (partner orders backfilled to delivery). */
+    fulfillment: mysqlEnum("fulfillment", ["pickup", "delivery"])
+      .notNull()
+      .default("pickup"),
+    /** Zone name snapshot at order time (zones are editable in settings). */
+    deliveryZone: varchar("delivery_zone", { length: 60 }),
+    /** Fee baked into total_kobo — reconciliation lives in reports. */
+    deliveryFeeKobo: int("delivery_fee_kobo").notNull().default(0),
+    /** Link to the saved address the customer picked, when logged in. */
+    deliveryAddressId: bigint("delivery_address_id", {
+      mode: "number",
+      unsigned: true,
+    }).references(() => customerAddresses.id),
+    /** Assigned rider (role 'rider') — null until dispatch assigns one. */
+    riderId: bigint("rider_id", { mode: "number", unsigned: true }).references(
+      () => users.id,
+    ),
     /** Claimed by the first board screen that printed the kitchen ticket. */
     kitchenPrintedAt: timestamp("kitchen_printed_at"),
   },
   (table) => [
     // NULL external_id rows (counter orders) never collide in MySQL uniques.
     uniqueIndex("orders_source_external_unique").on(table.source, table.externalId),
+    index("orders_rider_idx").on(table.riderId),
   ],
 );
 
@@ -979,6 +1025,11 @@ export const paymentIntents = mysqlTable(
     notes: varchar("notes", { length: 500 }),
     /** Frozen priced lines (PricedLine[] JSON) — paid amount must match. */
     linesJson: text("lines_json").notNull(),
+    /**
+     * Frozen delivery choice (v45): {fulfillment, address, zoneId, zoneName,
+     * feeKobo, addressId} — null for pickup. Settles into the order row.
+     */
+    deliveryJson: text("delivery_json"),
     amountKobo: int("amount_kobo").notNull(),
     /** Paystack redirect URL — kept so a retried init reuses the session. */
     authorizationUrl: varchar("authorization_url", { length: 255 }),

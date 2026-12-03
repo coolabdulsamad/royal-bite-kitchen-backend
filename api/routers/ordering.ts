@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { desc, eq, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { permProcedure, superadminProcedure } from "../auth/guards";
@@ -72,6 +73,75 @@ export const orderingRouter = createRouter({
           `(fee ${formatNaira(Math.round(input.deliveryFeeNaira * 100))}), ` +
           `whatsapp ${input.whatsappEnabled ? "on" : "off"}, min order ${formatNaira(Math.round(input.minOrderNaira * 100))}, ` +
           `hours "${input.hours || "always"}", prep notice ${input.prepNoticeMinutes} min`,
+      });
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      return toOrderingSettings(rows);
+    }),
+
+  /**
+   * Delivery zones (v45 / Phase 6) — the named areas riders serve, each with
+   * its own fee. Stored as JSON in settings; web checkout, the WhatsApp bot
+   * and reports all read the parsed shape from contracts/settings.ts.
+   */
+  updateZones: permProcedure("ordering", "manage")
+    .input(
+      z.object({
+        zones: z
+          .array(
+            z.object({
+              /** Existing zones keep their id; new rows leave it blank. */
+              id: z.number().int().positive().optional(),
+              name: z.string().trim().min(2).max(60),
+              feeNaira: z.number().min(0).max(100_000),
+              active: z.boolean(),
+            }),
+          )
+          .max(20),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const seenNames = new Set<string>();
+      const usedIds = new Set<number>();
+      let nextId = 1;
+      for (const z of input.zones) {
+        if (z.id !== undefined) nextId = Math.max(nextId, z.id + 1);
+      }
+      const zones = input.zones.map((z) => {
+        const key = z.name.toLowerCase();
+        if (seenNames.has(key)) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: `Duplicate zone name "${z.name}"`,
+          });
+        }
+        seenNames.add(key);
+        let id = z.id;
+        if (id === undefined || usedIds.has(id)) id = nextId++;
+        usedIds.add(id);
+        return { id, name: z.name, feeKobo: Math.round(z.feeNaira * 100), active: z.active };
+      });
+      const value = JSON.stringify(zones);
+      await db
+        .insert(settings)
+        .values({ key: "ordering_delivery_zones", value, updatedById: ctx.staff.sub })
+        .onDuplicateKeyUpdate({ set: { value, updatedById: ctx.staff.sub } });
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.zones",
+        entityType: "settings",
+        detail:
+          `Delivery zones saved — ${zones.length} zone(s): ` +
+          (zones.length > 0
+            ? zones
+                .map(
+                  (z) =>
+                    `${z.name} ${formatNaira(z.feeKobo)}${z.active ? "" : " (off)"}`,
+                )
+                .join(", ")
+            : "none"),
       });
       const rows = await db
         .select({ key: settings.key, value: settings.value })

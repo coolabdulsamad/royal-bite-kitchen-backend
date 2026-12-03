@@ -25,10 +25,12 @@ import {
   whatsappSessions,
 } from "@db/schema";
 import {
+  resolveDeliveryFee,
   toBusinessSettings,
   toOrderingSettings,
   toWhatsappSettings,
   whatsappIsLive,
+  type OrderingSettings,
   type WhatsAppSettings,
 } from "@contracts/settings";
 import { formatNaira } from "@contracts/money";
@@ -62,6 +64,10 @@ interface SessionContext {
   /** Ids in the order they were last listed — enables "reply with 3". */
   shownIds?: number[];
   lastOrderNo?: string;
+  /** Phase 6 checkout: pickup or our own rider delivery. */
+  fulfillment?: "pickup" | "delivery";
+  address?: string;
+  zoneId?: number | null;
 }
 
 interface Session {
@@ -79,6 +85,7 @@ interface BotEnv {
   businessPhone: string;
   prepNoticeMinutes: number;
   minOrderKobo: number;
+  ordering: OrderingSettings;
   menu: PublicMenuCategory[];
   origin: string;
 }
@@ -343,13 +350,85 @@ async function sendCart(db: Db, env: BotEnv, session: Session, note?: string): P
     type: "buttons",
     body:
       (note ? `${note}\n\n` : "") +
-      `🛒 *Your order:*\n${lines.join("\n")}\n\n*Total: ${formatNaira(priced.subtotalKobo)}*` +
-      `\n(pay at pickup — ready in about ${env.prepNoticeMinutes} min)`,
+      `🛒 *Your order:*\n${lines.join("\n")}\n\n*Items: ${formatNaira(priced.subtotalKobo)}*` +
+      `\n(${env.ordering.deliveryEnabled ? "pickup or delivery — fees shown at checkout" : `pay at pickup — ready in about ${env.prepNoticeMinutes} min`})`,
     buttons: [
       { id: "addmore", title: "＋ Add more" },
       { id: "checkout", title: "Checkout ✅" },
       { id: "clearcart", title: "Clear cart" },
     ],
+  });
+}
+
+/** Current server-side quote for the session delivery choice (never trust the stored fee). */
+function deliveryQuoteForSession(env: BotEnv, session: Session) {
+  if (session.ctx.fulfillment !== "delivery") return null;
+  return resolveDeliveryFee(env.ordering, session.ctx.zoneId ?? null);
+}
+
+async function sendFulfillment(db: Db, env: BotEnv, session: Session): Promise<void> {
+  const pickupOn = env.ordering.pickupEnabled;
+  const deliveryOn = env.ordering.deliveryEnabled;
+  if (pickupOn && !deliveryOn) {
+    session.ctx.fulfillment = "pickup";
+    await sendConfirm(db, env, session);
+    return;
+  }
+  if (deliveryOn && !pickupOn) {
+    session.ctx.fulfillment = "delivery";
+    await sendZones(db, env, session);
+    return;
+  }
+  if (!pickupOn && !deliveryOn) {
+    session.state = "cart";
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body: `Both pickup and delivery are off right now — please call ${env.businessPhone || "us"} 🙏`,
+    });
+    return;
+  }
+  session.state = "fulfillment";
+  await reply(db, env.wa, session.phone, {
+    type: "buttons",
+    body: `How should we get the food to you?`,
+    buttons: [
+      { id: "ful_pickup", title: "🏃 Pickup" },
+      { id: "ful_delivery", title: "🛵 Delivery" },
+    ],
+  });
+}
+
+async function sendZones(db: Db, env: BotEnv, session: Session): Promise<void> {
+  session.state = "zone";
+  session.ctx.fulfillment = "delivery";
+  const zones = env.ordering.zones.filter((z) => z.active).slice(0, 9);
+  const rows = zones.map((z) => ({
+    id: `zone_${z.id}`,
+    title: z.name.slice(0, 24),
+    description: `${formatNaira(z.feeKobo)} delivery`,
+  }));
+  rows.push({
+    id: "zone_other",
+    title: "Other areas",
+    description: `${formatNaira(env.ordering.deliveryFeeKobo)} delivery`,
+  });
+  await reply(db, env.wa, session.phone, {
+    type: "list",
+    body: `Where are we delivering? Pick your area — the fee is added once.`,
+    buttonLabel: "Choose area",
+    sectionTitle: "Delivery areas",
+    rows,
+  });
+}
+
+async function sendAskAddress(db: Db, env: BotEnv, session: Session): Promise<void> {
+  session.state = "checkout_address";
+  const quote = deliveryQuoteForSession(env, session);
+  await reply(db, env.wa, session.phone, {
+    type: "text",
+    body:
+      `Got it — *${quote?.zoneName ?? "Other areas"}* delivery (${formatNaira(quote?.feeKobo ?? 0)}).\n` +
+      `Now reply with the full delivery address (street, house number, landmark).`,
   });
 }
 
@@ -359,13 +438,33 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
   const lines = priced.pricedLines.map(
     (l) => `• ${l.quantity}× ${l.itemName} — ${formatNaira(l.lineTotalKobo)}`,
   );
+  const quote = deliveryQuoteForSession(env, session);
+  if (session.ctx.fulfillment === "delivery") {
+    if (!quote) {
+      // Zones changed mid-chat — make the customer pick a fresh area.
+      session.ctx.zoneId = undefined;
+      await sendZones(db, env, session);
+      return;
+    }
+    if (!session.ctx.address) {
+      await sendAskAddress(db, env, session);
+      return;
+    }
+  }
+  const feeKobo = quote?.feeKobo ?? 0;
+  const totalKobo = priced.subtotalKobo + feeKobo;
   await reply(db, env.wa, session.phone, {
     type: "buttons",
     body:
       `Please confirm 🙏\n\n${lines.join("\n")}\n\n` +
-      `*Total: ${formatNaira(priced.subtotalKobo)}*\n` +
-      `Name: ${session.ctx.name}\nPickup at ${env.businessName}` +
-      `\n\nPay when you collect — cash, card or transfer.`,
+      `*Items: ${formatNaira(priced.subtotalKobo)}*\n` +
+      (quote
+        ? `*Delivery (${quote.zoneName}): ${formatNaira(feeKobo)}*\n` +
+          `*Total: ${formatNaira(totalKobo)}*\n` +
+          `Name: ${session.ctx.name}\nDeliver to: ${session.ctx.address}`
+        : `*Total: ${formatNaira(totalKobo)}*\n` +
+          `Name: ${session.ctx.name}\nPickup at ${env.businessName}`) +
+      `\n\nPay when ${quote ? "the rider arrives" : "you collect"} — cash, card or transfer.`,
     buttons: [
       { id: "confirm", title: "✅ Place order" },
       { id: "cancel", title: "✖ Cancel" },
@@ -379,6 +478,18 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
     return;
   }
   try {
+    const fulfillment = session.ctx.fulfillment ?? "pickup";
+    const quote = deliveryQuoteForSession(env, session);
+    if (fulfillment === "delivery") {
+      if (!quote || !session.ctx.address) {
+        await reply(db, env.wa, session.phone, {
+          type: "text",
+          body: `That delivery area isn't available anymore — please pick again.`,
+        });
+        await sendZones(db, env, session);
+        return;
+      }
+    }
     const placed = await placeChannelOrder(db, {
       source: "whatsapp",
       phone: session.phone,
@@ -386,15 +497,31 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
       lines: session.cart,
       idempotencyKey: `wa-${session.phone}-${session.id}`,
       minOrderKobo: env.minOrderKobo,
+      fulfillment,
+      delivery:
+        fulfillment === "delivery" && quote && session.ctx.address
+          ? {
+              address: session.ctx.address,
+              zoneId: quote.zoneId,
+              zoneName: quote.zoneName,
+              feeKobo: quote.feeKobo,
+            }
+          : undefined,
     });
     session.ctx.lastOrderNo = placed.orderNo;
     await reply(db, env.wa, session.phone, {
       type: "text",
       body:
         `🎉 Order *${placed.orderNo}* confirmed${placed.duplicate ? " (already placed)" : ""}!\n\n` +
-        `Total: ${formatNaira(placed.totalKobo)} — pay at pickup.\n` +
-        `Ready in about ${env.prepNoticeMinutes} minutes. We'll message you here when it's on the fire and when it's ready.\n\n` +
-        `Track it anytime: type STATUS ${placed.orderNo}\n` +
+        (placed.feeKobo > 0
+          ? `Items: ${formatNaira(placed.subtotalKobo)}\nDelivery: ${formatNaira(placed.feeKobo)}\n`
+          : "") +
+        `Total: ${formatNaira(placed.totalKobo)} — pay ${fulfillment === "delivery" ? "the rider on arrival" : "at pickup"}.\n` +
+        (fulfillment === "delivery"
+          ? `Deliver to: ${session.ctx.address}\n`
+          : `Ready in about ${env.prepNoticeMinutes} minutes. `) +
+        `We'll message you here as it moves.` +
+        `\n\nTrack it anytime: type STATUS ${placed.orderNo}\n` +
         `or visit ${env.origin}/order/track?no=${placed.orderNo}`,
     });
     // The order is placed — retire the session so the next message starts a
@@ -422,6 +549,10 @@ async function sendStatus(
       status: orders.status,
       totalKobo: orders.totalKobo,
       customerPhone: orders.customerPhone,
+      fulfillment: orders.fulfillment,
+      deliveryAddress: orders.deliveryAddress,
+      deliveryZone: orders.deliveryZone,
+      deliveryFeeKobo: orders.deliveryFeeKobo,
     })
     .from(orders)
     .where(and(eq(orders.orderNo, orderNo), inArray(orders.source, ["web", "whatsapp"])))
@@ -437,14 +568,25 @@ async function sendStatus(
   const statusText: Record<string, string> = {
     placed: "received and waiting for the kitchen 📋",
     preparing: "on the fire right now 👨‍🍳",
-    ready: `READY for pickup ✅ — come on over! (${formatNaira(order.totalKobo)}, pay at pickup)`,
+    ready:
+      order.fulfillment === "delivery"
+        ? `ready and waiting for a rider ✅ — we'll message when it's on the way`
+        : `READY for pickup ✅ — come on over! (${formatNaira(order.totalKobo)}, pay at pickup)`,
+    delivering: "on the way with our rider 🛵",
+    delivered: "delivered — enjoy! 😋",
     served: "served — enjoy! 😋",
     completed: "completed — thank you! 🙏",
     cancelled: "cancelled. Sorry about that — call us if this looks wrong.",
   };
+  const deliveryNote =
+    order.fulfillment === "delivery"
+      ? `\nDeliver to: ${order.deliveryAddress ?? "—"}` +
+        `\nArea: ${order.deliveryZone ?? "Other areas"}` +
+        `\nDelivery fee: ${formatNaira(order.deliveryFeeKobo)}`
+      : "";
   await reply(db, env.wa, phone, {
     type: "text",
-    body: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}`,
+    body: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}${deliveryNote}`,
   });
 }
 
@@ -515,6 +657,7 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     businessPhone: business.businessPhone,
     prepNoticeMinutes: ordering.prepNoticeMinutes,
     minOrderKobo: ordering.minOrderKobo,
+    ordering,
     menu: [],
     origin: args.origin,
   };
@@ -701,8 +844,33 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     }
     if (replyId === "name_default") {
       session.ctx.name = session.ctx.profileName ?? "WhatsApp customer";
+      await sendFulfillment(db, env, session);
+      return finish("fulfillment");
+    }
+    if (replyId === "ful_pickup") {
+      session.ctx.fulfillment = "pickup";
+      session.ctx.zoneId = undefined;
+      session.ctx.address = undefined;
       await sendConfirm(db, env, session);
-      return finish("confirm");
+      return finish("pickup");
+    }
+    if (replyId === "ful_delivery") {
+      await sendZones(db, env, session);
+      return finish("zones");
+    }
+    if (replyId === "zone_other" || replyId.startsWith("zone_")) {
+      session.ctx.zoneId = replyId === "zone_other" ? null : Number(replyId.slice(5));
+      const quote = deliveryQuoteForSession(env, session);
+      if (!quote) {
+        await reply(db, wa, phone, {
+          type: "text",
+          body: `That delivery area isn't available anymore — please pick again.`,
+        });
+        await sendZones(db, env, session);
+        return finish("stale-zone");
+      }
+      await sendAskAddress(db, env, session);
+      return finish("ask-address");
     }
     if (replyId === "confirm") {
       if (session.state !== "confirm") {
@@ -770,6 +938,18 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
       return finish("bad-name");
     }
     session.ctx.name = text;
+    await sendFulfillment(db, env, session);
+    return finish("fulfillment");
+  }
+  if (session.state === "checkout_address") {
+    if (text.length < 5 || text.length > 500) {
+      await reply(db, wa, phone, {
+        type: "text",
+        body: `Please reply with the full delivery address — street, house number and a landmark (5–500 characters).`,
+      });
+      return finish("bad-address");
+    }
+    session.ctx.address = text;
     await sendConfirm(db, env, session);
     return finish("confirm");
   }
@@ -845,7 +1025,11 @@ async function sendAskName(db: Db, env: BotEnv, session: Session): Promise<void>
 
 export async function notifyWhatsAppOrderStatus(
   db: Db,
-  args: { orderId: number; event: "preparing" | "ready" | "cancelled"; reason?: string },
+  args: {
+    orderId: number;
+    event: "preparing" | "ready" | "delivering" | "delivered" | "cancelled";
+    reason?: string;
+  },
 ): Promise<void> {
   try {
     const [order] = await db
@@ -853,6 +1037,7 @@ export async function notifyWhatsAppOrderStatus(
         orderNo: orders.orderNo,
         source: orders.source,
         customerPhone: orders.customerPhone,
+        fulfillment: orders.fulfillment,
       })
       .from(orders)
       .where(eq(orders.id, args.orderId))
@@ -874,8 +1059,14 @@ export async function notifyWhatsAppOrderStatus(
       args.event === "preparing"
         ? `👨‍🍳 Good news — the kitchen just started on order *${order.orderNo}*!`
         : args.event === "ready"
-          ? `✅ Order *${order.orderNo}* is READY for pickup — come on over!`
-          : `❌ Order *${order.orderNo}* was cancelled${args.reason ? ` (${args.reason})` : ""}. Sorry — call us if this looks wrong.`;
+          ? order.fulfillment === "delivery"
+            ? `✅ Order *${order.orderNo}* is READY — we're handing it to a rider shortly.`
+            : `✅ Order *${order.orderNo}* is READY for pickup — come on over!`
+          : args.event === "delivering"
+            ? `🛵 Order *${order.orderNo}* is on the way — our rider is heading to you.`
+            : args.event === "delivered"
+              ? `📦 Order *${order.orderNo}* has been delivered. Enjoy!`
+              : `❌ Order *${order.orderNo}* was cancelled${args.reason ? ` (${args.reason})` : ""}. Sorry — call us if this looks wrong.`;
     await db.insert(whatsappMessages).values({
       phone,
       direction: "out",

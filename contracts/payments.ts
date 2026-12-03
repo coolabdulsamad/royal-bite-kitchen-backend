@@ -17,6 +17,7 @@ export const PAYMENT_METHOD_LABEL: Record<PaymentMethod, string> = {
 export const DISCOUNT_LIMIT_PERCENT: Record<StaffRole, number> = {
   sales: 5,
   "ordering-sales": 5,
+  rider: 0, // rider accounts deliver orders; they never discount
   accountant: 0, // money roles never sell, so they never discount
   auditor: 0,
   manager: 20,

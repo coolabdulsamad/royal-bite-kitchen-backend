@@ -17,6 +17,7 @@ export const SETTING_KEYS = [
   "ordering_hours",
   "ordering_min_order_kobo",
   "ordering_delivery_fee_kobo",
+  "ordering_delivery_zones",
   "ordering_prep_notice_minutes",
   // ------------------------------------------------- customer accounts (v42)
   "sms_provider",
@@ -97,6 +98,7 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   ordering_hours: "Ordering hours",
   ordering_min_order_kobo: "Minimum order",
   ordering_delivery_fee_kobo: "Delivery fee",
+  ordering_delivery_zones: "Delivery zones",
   ordering_prep_notice_minutes: "Preparation notice",
   sms_provider: "SMS provider",
   sms_termii_api_key: "Termii API key",
@@ -122,9 +124,20 @@ export interface OrderingSettings {
   /** Free-text service window shown to customers, e.g. "09:00 – 21:00". */
   hours: string;
   minOrderKobo: number;
+  /** Fallback fee for addresses outside every zone ("Other areas"). */
   deliveryFeeKobo: number;
+  /** Named delivery zones (v45) — fee by area, admin-managed. */
+  zones: DeliveryZone[];
   /** How far ahead of pickup the kitchen wants orders, in minutes. */
   prepNoticeMinutes: number;
+}
+
+/** A named delivery zone — fee matched by area name at checkout (Phase 6). */
+export interface DeliveryZone {
+  id: number;
+  name: string;
+  feeKobo: number;
+  active: boolean;
 }
 
 export const DEFAULT_ORDERING_SETTINGS: OrderingSettings = {
@@ -135,8 +148,31 @@ export const DEFAULT_ORDERING_SETTINGS: OrderingSettings = {
   hours: "",
   minOrderKobo: 0,
   deliveryFeeKobo: 0,
+  zones: [],
   prepNoticeMinutes: 20,
 };
+
+/** Parse + normalize the zones JSON — never trust stored shapes blindly. */
+export function parseDeliveryZones(raw: string | null | undefined): DeliveryZone[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const zones: DeliveryZone[] = [];
+    for (const z of parsed) {
+      if (typeof z !== "object" || z === null) continue;
+      const rec = z as Record<string, unknown>;
+      const id = Number(rec.id);
+      const name = String(rec.name ?? "").trim().slice(0, 60);
+      const feeKobo = Math.max(0, Math.round(Number(rec.feeKobo) || 0));
+      if (!Number.isInteger(id) || id <= 0 || name.length < 2) continue;
+      zones.push({ id, name, feeKobo, active: rec.active !== false });
+    }
+    return zones;
+  } catch {
+    return [];
+  }
+}
 
 /** Parse the online-ordering settings out of raw settings rows. */
 export function toOrderingSettings(
@@ -157,8 +193,32 @@ export function toOrderingSettings(
     hours: (map.get("ordering_hours") ?? "").slice(0, 60),
     minOrderKobo: kobo("ordering_min_order_kobo", 0),
     deliveryFeeKobo: kobo("ordering_delivery_fee_kobo", 0),
+    zones: parseDeliveryZones(map.get("ordering_delivery_zones")),
     prepNoticeMinutes: Math.min(240, kobo("ordering_prep_notice_minutes", 20)),
   };
+}
+
+/**
+ * Resolve a delivery fee server-side (web checkout AND WhatsApp bot both use
+ * this): a picked zone wins; zoneId null = "Other areas" at the default fee.
+ * Returns null when delivery is off or the zone id is unknown/inactive —
+ * callers turn that into a validation error, never a silent fee of 0.
+ */
+export function resolveDeliveryFee(
+  ordering: OrderingSettings,
+  zoneId: number | null,
+): { zoneId: number | null; zoneName: string; feeKobo: number } | null {
+  if (!ordering.deliveryEnabled) return null;
+  if (zoneId === null) {
+    return {
+      zoneId: null,
+      zoneName: "Other areas",
+      feeKobo: ordering.deliveryFeeKobo,
+    };
+  }
+  const zone = ordering.zones.find((z) => z.id === zoneId && z.active);
+  if (!zone) return null;
+  return { zoneId: zone.id, zoneName: zone.name, feeKobo: zone.feeKobo };
 }
 
 /** SMS delivery configuration for customer OTP codes (v42). */

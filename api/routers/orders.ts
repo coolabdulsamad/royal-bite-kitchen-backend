@@ -12,6 +12,7 @@ import {
 } from "@contracts/orders";
 import { priceOrderLines, type ModifierSnapshot } from "../pricing";
 import { notifyWhatsAppOrderStatus } from "../lib/whatsappBot";
+import { logEvent } from "../audit";
 
 const lineSchema = z.object({
   itemId: z.number().int().positive(),
@@ -100,10 +101,15 @@ export const ordersRouter = createRouter({
         limit: z.number().int().min(1).max(200).default(100),
       }),
     )
-    .query(async ({ input }) => {
+    .query(async ({ ctx, input }) => {
       const db = getDb();
       const active = input.status === "active";
       const conditions = [];
+      // Rider logins only ever see their own assigned deliveries — the board
+      // never leaks other riders' addresses or customer phones.
+      if (ctx.staff.role === "rider") {
+        conditions.push(eq(orders.riderId, ctx.staff.sub));
+      }
       if (input.status !== "all") {
         conditions.push(
           active
@@ -138,6 +144,14 @@ export const ordersRouter = createRouter({
           customerName: orders.customerName,
           customerPhone: orders.customerPhone,
           deliveryAddress: orders.deliveryAddress,
+          fulfillment: orders.fulfillment,
+          deliveryZone: orders.deliveryZone,
+          deliveryFeeKobo: orders.deliveryFeeKobo,
+          deliveryAddressId: orders.deliveryAddressId,
+          riderId: orders.riderId,
+          riderName: sql<string | null>`(
+            SELECT ru.name FROM users ru WHERE ru.id = ${orders.riderId} LIMIT 1
+          )`.as("rider_name"),
           kitchenPrintedAt: orders.kitchenPrintedAt,
           /** Live invoice state for partner orders (scalar subqueries keep
            *  one row per order even after cancel + re-invoice). */
@@ -176,14 +190,15 @@ export const ordersRouter = createRouter({
         ...r,
         /** Partner-order receivable state: unsettled → invoiced → settled. */
         settlementState:
-          r.source === "pos"
-            ? null
-            : r.liveInvoiceStatus === "paid"
+          r.source === "glovo" || r.source === "chowdeck"
+            ? r.liveInvoiceStatus === "paid"
               ? ("settled" as const)
               : r.liveInvoiceStatus === "open"
                 ? ("invoiced" as const)
-                : ("unsettled" as const),
-        settlementInvoiceNo: r.source === "pos" ? null : r.liveInvoiceNo,
+                : ("unsettled" as const)
+            : null,
+        settlementInvoiceNo:
+          r.source === "glovo" || r.source === "chowdeck" ? r.liveInvoiceNo : null,
         createdAt: r.createdAt.toISOString(),
         updatedAt: r.updatedAt.toISOString(),
         cancelledAt: r.cancelledAt ? r.cancelledAt.toISOString() : null,
@@ -204,16 +219,16 @@ export const ordersRouter = createRouter({
     }),
 
   /**
-   * Advance a ticket through the kitchen workflow (placed → preparing →
-   * ready → served). Any role can bump — the kitchen screen uses a normal
-   * staff login. Forward-only, enforced conditionally so two taps on two
-   * screens can't skip or double-advance.
+   * Advance a ticket through the kitchen workflow. Pickup tickets end at
+   * served; own-delivery tickets (web/WhatsApp) go ready → delivering →
+   * delivered with a rider. Forward-only, enforced conditionally so two taps
+   * on two screens can't skip or double-advance.
    */
   advance: permProcedure("orders", "manage")
     .input(
       z.object({
         orderId: z.number().int().positive(),
-        to: z.enum(["preparing", "ready", "served"]),
+        to: z.enum(["preparing", "ready", "served", "delivering", "delivered"]),
       }),
     )
     .mutation(async ({ input }) => {
@@ -222,16 +237,50 @@ export const ordersRouter = createRouter({
         preparing: ["placed"],
         ready: ["placed", "preparing"],
         served: ["placed", "preparing", "ready"],
+        delivering: ["ready"],
+        delivered: ["delivering"],
       };
+      const [ord] = await db
+        .select({
+          id: orders.id,
+          status: orders.status,
+          source: orders.source,
+          fulfillment: orders.fulfillment,
+        })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      if (!ord) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      }
+      const ownDelivery =
+        ord.fulfillment === "delivery" &&
+        (ord.source === "web" || ord.source === "whatsapp");
+      const partnerDelivery = ord.source === "glovo" || ord.source === "chowdeck";
+      if (input.to === "served" && ord.fulfillment === "delivery" && !partnerDelivery) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Delivery orders go out with a rider — use Hand to rider",
+        });
+      }
+      if ((input.to === "delivering" || input.to === "delivered") && !ownDelivery) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Rider steps only apply to own web/WhatsApp delivery orders",
+        });
+      }
       // Serving a ticket the customer ALREADY paid closes it out — the meal
-      // is done and the money is in. An unpaid served POS order stays on the
-      // board (dine-in guests often pay after eating). Partner delivery
-      // orders always close at served: their money is tracked on the
-      // settlements page, never at the till.
+      // is done and the money is in. An unpaid served order on our own
+      // channels stays on the board until it's paid at the till; partner
+      // delivery orders always close at served because their money is tracked
+      // on the settlements page, never at the till. "delivered" works the same
+      // way for rider hand-off.
       const target =
         input.to === "served"
-          ? sql<OrderStatus>`IF(${orders.saleId} IS NULL AND ${orders.source} = 'pos', 'served', 'completed')`
-          : input.to;
+          ? sql<OrderStatus>`IF(${orders.saleId} IS NULL AND ${orders.source} IN ('pos','web','whatsapp'), 'served', 'completed')`
+          : input.to === "delivered"
+            ? sql<OrderStatus>`IF(${orders.saleId} IS NULL, 'delivered', 'completed')`
+            : input.to;
       const [result] = await db
         .update(orders)
         .set({ status: target, updatedAt: new Date() })
@@ -242,15 +291,7 @@ export const ordersRouter = createRouter({
           ),
         );
       if (result.affectedRows === 0) {
-        const [current] = await db
-          .select({ status: orders.status })
-          .from(orders)
-          .where(eq(orders.id, input.orderId))
-          .limit(1);
-        if (!current) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
-        }
-        if (statusRank(current.status) >= statusRank(input.to)) {
+        if (statusRank(ord.status) >= statusRank(input.to)) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "This ticket already moved past that step — refresh the board",
@@ -259,21 +300,185 @@ export const ordersRouter = createRouter({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message:
-            current.status === "completed" || current.status === "cancelled"
-              ? `This order is ${current.status} — it can't move on the board`
+            ord.status === "completed" || ord.status === "cancelled"
+              ? `This order is ${ord.status} — it can't move on the board`
               : "This ticket can't move that way",
         });
       }
-      // Read back the real status — serving a paid ticket lands on completed.
+      // Read back the real status — serving/delivering a paid ticket lands on completed.
       const [after] = await db
         .select({ status: orders.status })
         .from(orders)
         .where(eq(orders.id, input.orderId))
         .limit(1);
-      // WhatsApp customers get a chat message when their food starts cooking
-      // and when it's ready (dev mode: recorded in the WhatsApp log).
       const realStatus = after?.status ?? input.to;
-      if (realStatus === "preparing" || realStatus === "ready") {
+      if (
+        realStatus === "preparing" ||
+        realStatus === "ready" ||
+        realStatus === "delivering" ||
+        realStatus === "delivered"
+      ) {
+        void notifyWhatsAppOrderStatus(db, { orderId: input.orderId, event: realStatus });
+      }
+      return { ok: true as const, orderId: input.orderId, status: realStatus };
+    }),
+
+  /** Active rider accounts for the dispatch dropdown on the orders board. */
+  riders: permProcedure("orders", "view").query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({ id: users.id, name: users.name, staffCode: users.staffCode })
+      .from(users)
+      .where(and(eq(users.role, "rider"), eq(users.active, true)))
+      .orderBy(asc(users.name));
+    return rows;
+  }),
+
+  /**
+   * Assign (or clear) the rider on an own-delivery order — dispatch power is
+   * orders:manage; riders themselves use riderAdvance below.
+   */
+  assignRider: permProcedure("orders", "manage")
+    .input(
+      z.object({
+        orderId: z.number().int().positive(),
+        riderId: z.number().int().positive().nullable(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const [ord] = await db
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          status: orders.status,
+          source: orders.source,
+          fulfillment: orders.fulfillment,
+        })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      if (!ord) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      }
+      if (
+        ord.fulfillment !== "delivery" ||
+        (ord.source !== "web" && ord.source !== "whatsapp")
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Only own web/WhatsApp delivery orders can be assigned a rider",
+        });
+      }
+      if (ord.status === "completed" || ord.status === "cancelled") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Order ${ord.orderNo} is ${ord.status} — rider can't be changed`,
+        });
+      }
+      let riderName: string | null = null;
+      if (input.riderId !== null) {
+        const [rider] = await db
+          .select({ id: users.id, name: users.name, role: users.role, active: users.active })
+          .from(users)
+          .where(eq(users.id, input.riderId))
+          .limit(1);
+        if (!rider || rider.role !== "rider" || !rider.active) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Pick an active rider account",
+          });
+        }
+        riderName = rider.name;
+      }
+      await db
+        .update(orders)
+        .set({ riderId: input.riderId, updatedAt: new Date() })
+        .where(eq(orders.id, input.orderId));
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "orders.rider",
+        entityType: "order",
+        entityId: input.orderId,
+        detail: input.riderId
+          ? `${ord.orderNo} assigned to rider ${riderName}`
+          : `${ord.orderNo} rider unassigned`,
+      });
+      return { ok: true as const, orderId: input.orderId, riderId: input.riderId, riderName };
+    }),
+
+  /**
+   * Rider self-service: a rider moves ONLY their own assigned deliveries
+   * ready → delivering → delivered. Role is checked in code (the rider role
+   * has orders:view but never orders:manage in the permission matrix).
+   */
+  riderAdvance: permProcedure("orders", "view")
+    .input(
+      z.object({
+        orderId: z.number().int().positive(),
+        to: z.enum(["delivering", "delivered"]),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.staff.role !== "rider") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Only rider accounts use the rider buttons",
+        });
+      }
+      const db = getDb();
+      const [ord] = await db
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          status: orders.status,
+          source: orders.source,
+          fulfillment: orders.fulfillment,
+          riderId: orders.riderId,
+        })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      if (!ord) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      }
+      if (ord.riderId !== ctx.staff.sub) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "That delivery is assigned to another rider",
+        });
+      }
+      if (
+        ord.fulfillment !== "delivery" ||
+        (ord.source !== "web" && ord.source !== "whatsapp")
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Rider steps only apply to own delivery orders",
+        });
+      }
+      const from = input.to === "delivering" ? "ready" : "delivering";
+      const target =
+        input.to === "delivered"
+          ? sql<OrderStatus>`IF(${orders.saleId} IS NULL, 'delivered', 'completed')`
+          : sql<OrderStatus>`'delivering'`;
+      const [result] = await db
+        .update(orders)
+        .set({ status: target, updatedAt: new Date() })
+        .where(and(eq(orders.id, input.orderId), eq(orders.status, from)));
+      if (result.affectedRows === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Order ${ord.orderNo} already moved — refresh your list`,
+        });
+      }
+      const [after] = await db
+        .select({ status: orders.status })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      const realStatus = after?.status ?? input.to;
+      if (realStatus === "delivering" || realStatus === "delivered") {
         void notifyWhatsAppOrderStatus(db, { orderId: input.orderId, event: realStatus });
       }
       return { ok: true as const, orderId: input.orderId, status: realStatus };

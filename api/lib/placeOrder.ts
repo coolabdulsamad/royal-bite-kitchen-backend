@@ -38,8 +38,20 @@ export interface ChannelOrderResult {
   duplicate: boolean;
   orderId: number;
   orderNo: string;
+  /** Items only — delivery fee is separate so reports can isolate it. */
+  subtotalKobo: number;
+  feeKobo: number;
   totalKobo: number;
   pricedLines: PricedLine[];
+}
+
+/** Frozen delivery choice carried by web checkout, Paystack intents and the bot. */
+export interface DeliveryQuote {
+  address: string;
+  zoneId: number | null;
+  zoneName: string;
+  feeKobo: number;
+  addressId?: number | null;
 }
 
 export async function placeChannelOrder(
@@ -53,6 +65,9 @@ export async function placeChannelOrder(
     lines: OrderLineInput[];
     idempotencyKey: string;
     minOrderKobo: number;
+    /** Defaults to pickup — delivery adds its fee to the order total. */
+    fulfillment?: "pickup" | "delivery";
+    delivery?: DeliveryQuote;
   },
 ): Promise<ChannelOrderResult> {
   const { pricedLines, subtotalKobo } = await priceOrderLines(db, args.lines);
@@ -63,6 +78,9 @@ export async function placeChannelOrder(
     });
   }
 
+  const fulfillment = args.fulfillment ?? "pickup";
+  const feeKobo = fulfillment === "delivery" ? (args.delivery?.feeKobo ?? 0) : 0;
+  const totalKobo = subtotalKobo + feeKobo;
   const label = args.customerName.slice(0, 64);
   try {
     const created = await db.transaction(async (tx) => {
@@ -73,11 +91,19 @@ export async function placeChannelOrder(
           label,
           notes: args.notes || null,
           staffId: null,
-          totalKobo: subtotalKobo,
+          totalKobo,
           source: args.source,
           externalId: args.idempotencyKey,
           customerName: args.customerName,
           customerPhone: args.phone,
+          fulfillment,
+          deliveryAddress:
+            fulfillment === "delivery" ? (args.delivery?.address ?? null) : null,
+          deliveryZone:
+            fulfillment === "delivery" ? (args.delivery?.zoneName ?? null) : null,
+          deliveryFeeKobo: feeKobo,
+          deliveryAddressId:
+            fulfillment === "delivery" ? (args.delivery?.addressId ?? null) : null,
         })
         .$returningId();
       const orderNo = `ORD-${String(row.id).padStart(6, "0")}`;
@@ -98,7 +124,9 @@ export async function placeChannelOrder(
     log.info(`${args.source} order placed`, {
       orderId: created.orderId,
       orderNo: created.orderNo,
-      totalKobo: subtotalKobo,
+      totalKobo,
+      fulfillment,
+      feeKobo,
       phone: args.phone.slice(-4).padStart(args.phone.length, "*"),
     });
     return {
@@ -106,7 +134,9 @@ export async function placeChannelOrder(
       duplicate: false,
       orderId: created.orderId,
       orderNo: created.orderNo,
-      totalKobo: subtotalKobo,
+      subtotalKobo,
+      feeKobo,
+      totalKobo,
       pricedLines,
     };
   } catch (err) {
@@ -122,6 +152,8 @@ export async function placeChannelOrder(
           duplicate: true,
           orderId: existing.id,
           orderNo: existing.orderNo,
+          subtotalKobo: existing.totalKobo - feeKobo,
+          feeKobo,
           totalKobo: existing.totalKobo,
           pricedLines,
         };

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { and, desc, eq, gt, gte, isNotNull, isNull, like, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lt, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { permProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
@@ -10,6 +10,7 @@ import {
   customers,
   expenses,
   menuItems,
+  orders,
   payrollItems,
   payrollRuns,
   saleItems,
@@ -717,6 +718,102 @@ export const reportsRouter = createRouter({
       debtors: rows,
       totalKobo: rows.reduce((s, r) => s + r.creditBalanceKobo, 0),
       count: rows.length,
+    };
+  }),
+
+  /**
+   * Own-delivery analytics (v45 / Phase 6): web/WhatsApp delivery orders by
+   * zone, status and rider. Order fees are quoted at placement time; the
+   * recognised fee column only counts completed sales in the range so it
+   * reconciles with the revenue reports.
+   */
+  deliverySummary: permProcedure("reports", "view").input(rangeInput).query(async ({ input }) => {
+    const db = getDb();
+    const { fromStart, toEnd } = rangeBounds(input);
+    const ownDelivery = and(
+      inArray(orders.source, ["web", "whatsapp"]),
+      eq(orders.fulfillment, "delivery"),
+      gte(orders.createdAt, fromStart),
+      lt(orders.createdAt, toEnd),
+    );
+    const liveDelivery = and(ownDelivery, sql`${orders.status} <> 'cancelled'`);
+
+    const [totals] = await db
+      .select({
+        orderCount: sql<number>`count(*)`,
+        feesKobo: sql<number>`coalesce(sum(${orders.deliveryFeeKobo}), 0)`,
+        deliveredCount: sql<number>`coalesce(sum(CASE WHEN ${orders.status} IN ('delivered','completed') THEN 1 ELSE 0 END), 0)`,
+        cancelledCount: sql<number>`coalesce(sum(CASE WHEN ${orders.status} = 'cancelled' THEN 1 ELSE 0 END), 0)`,
+      })
+      .from(orders)
+      .where(ownDelivery);
+
+    const zones = await db
+      .select({
+        zoneName: sql<string>`coalesce(${orders.deliveryZone}, 'Other areas')`,
+        orderCount: sql<number>`count(*)`,
+        feesKobo: sql<number>`coalesce(sum(${orders.deliveryFeeKobo}), 0)`,
+        deliveredCount: sql<number>`coalesce(sum(CASE WHEN ${orders.status} IN ('delivered','completed') THEN 1 ELSE 0 END), 0)`,
+      })
+      .from(orders)
+      .where(liveDelivery)
+      // Group by the raw column: NULL becomes the "Other areas" label via the
+      // coalesce in the SELECT — and only_full_group_by accepts it because the
+      // label is a plain function of the grouped column.
+      .groupBy(orders.deliveryZone)
+      .orderBy(desc(sql`sum(${orders.deliveryFeeKobo})`), orders.deliveryZone);
+
+    const byStatus = await db
+      .select({
+        status: orders.status,
+        count: sql<number>`count(*)`,
+      })
+      .from(orders)
+      .where(ownDelivery)
+      .groupBy(orders.status)
+      .orderBy(orders.status);
+
+    const riders = await db
+      .select({
+        riderId: orders.riderId,
+        riderName: sql<string | null>`(select ru.name from users ru where ru.id = ${orders.riderId} limit 1)`,
+        orderCount: sql<number>`count(*)`,
+        deliveredCount: sql<number>`coalesce(sum(CASE WHEN ${orders.status} IN ('delivered','completed') THEN 1 ELSE 0 END), 0)`,
+        feesKobo: sql<number>`coalesce(sum(${orders.deliveryFeeKobo}), 0)`,
+      })
+      .from(orders)
+      .where(and(liveDelivery, sql`${orders.riderId} is not null`))
+      .groupBy(orders.riderId)
+      .orderBy(desc(sql`count(*)`));
+
+    // Recognised delivery-fee revenue: completed sales in the same range.
+    // This is the number that ties to Sales / P&L — order fees above are the
+    // operational pipeline (includes tickets not yet paid).
+    const [recognised] = await db
+      .select({ feesKobo: sql<number>`coalesce(sum(${sales.deliveryFeeKobo}), 0)` })
+      .from(sales)
+      .where(and(salesInRange(fromStart, toEnd), gt(sales.deliveryFeeKobo, 0)));
+
+    return {
+      orderCount: Number(totals?.orderCount ?? 0),
+      cancelledCount: Number(totals?.cancelledCount ?? 0),
+      deliveredCount: Number(totals?.deliveredCount ?? 0),
+      feesKobo: Number(totals?.feesKobo ?? 0),
+      recognisedFeesKobo: Number(recognised?.feesKobo ?? 0),
+      zones: zones.map((z) => ({
+        zoneName: String(z.zoneName),
+        orderCount: Number(z.orderCount),
+        deliveredCount: Number(z.deliveredCount),
+        feesKobo: Number(z.feesKobo),
+      })),
+      byStatus: byStatus.map((s) => ({ status: s.status, count: Number(s.count) })),
+      riders: riders.map((r) => ({
+        riderId: r.riderId,
+        riderName: r.riderName ?? "Unknown rider",
+        orderCount: Number(r.orderCount),
+        deliveredCount: Number(r.deliveredCount),
+        feesKobo: Number(r.feesKobo),
+      })),
     };
   }),
 

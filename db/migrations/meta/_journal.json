@@ -176,6 +176,13 @@
       "when": 1796342400000,
       "tag": "0024_whatsapp_bot",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "5",
+      "when": 1796428800000,
+      "tag": "0025_delivery",
+      "breakpoints": true
     }
   ]
 }

@@ -7,6 +7,7 @@ import { customerProcedure, maybeCustomerProcedure } from "../auth/guards";
 import { signCustomerToken } from "../auth/jwt";
 import { getDb } from "../queries/connection";
 import {
+  customerAddresses,
   customerOtps,
   customers,
   menuItems,
@@ -17,6 +18,7 @@ import {
 } from "@db/schema";
 import {
   paystackIsLive,
+  resolveDeliveryFee,
   toBusinessSettings,
   toOrderingSettings,
   toPaystackSettings,
@@ -97,6 +99,14 @@ export const webshopRouter = createRouter({
       deliveryFeeKobo: ordering.deliveryFeeKobo,
       minOrderKobo: ordering.minOrderKobo,
       prepNoticeMinutes: ordering.prepNoticeMinutes,
+      /** Phase 6: active zones for the checkout picker + the default fee for "Other areas". */
+      delivery: {
+        enabled: ordering.deliveryEnabled,
+        defaultFeeKobo: ordering.deliveryFeeKobo,
+        zones: ordering.zones
+          .filter((z) => z.active)
+          .map((z) => ({ id: z.id, name: z.name, feeKobo: z.feeKobo })),
+      },
       // Only the PUBLIC key is ever exposed — the secret never leaves the API.
       payments: {
         online: paystack.enabled,
@@ -114,15 +124,14 @@ export const webshopRouter = createRouter({
   }),
 
   /**
-   * Place a pickup order as a guest. The server re-prices every line against
-   * the live menu (shared priceOrderLines with the POS), so client-sent
-   * prices are never trusted. Idempotent: the browser sends one
+   * Place a web order (pickup or own delivery). The server re-prices every
+   * line against the live menu (shared priceOrderLines with the POS), so
+   * client-sent prices are never trusted. Idempotent: the browser sends one
    * idempotencyKey per checkout; retries return the already-created order
    * (unique index on source+externalId) instead of double-firing the kitchen.
    *
-   * Phase 2 is pickup-only — delivery zones/fees arrive with Phase 6.
-   * Payment happens at pickup through the normal order-pay flow, so the
-   * ledger is untouched here.
+   * Delivery adds the zone fee server-side (resolveDeliveryFee) — the fee is
+   * revenue, never a menu line, and it reconciles in Reports → Delivery.
    */
   placeOrder: maybeCustomerProcedure
     .input(
@@ -132,6 +141,12 @@ export const webshopRouter = createRouter({
         customerPhone: z.string().trim().min(7).max(40),
         notes: z.string().trim().max(500).optional(),
         items: z.array(cartLineSchema).min(1).max(100),
+        fulfillment: z.enum(["pickup", "delivery"]).default("pickup"),
+        deliveryAddress: z.string().trim().min(10).max(255).optional(),
+        /** null = "Other areas" at the default fee. */
+        deliveryZoneId: z.number().int().positive().nullable().optional(),
+        saveAddress: z.boolean().optional().default(false),
+        addressLabel: z.string().trim().min(2).max(40).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -148,11 +163,41 @@ export const webshopRouter = createRouter({
         .select({ key: settings.key, value: settings.value })
         .from(settings);
       const ordering = toOrderingSettings(rows);
-      if (!ordering.enabled || !ordering.pickupEnabled) {
+      const channelOpen =
+        input.fulfillment === "pickup" ? ordering.pickupEnabled : ordering.deliveryEnabled;
+      if (!ordering.enabled || !channelOpen) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
-          message: "Online ordering is currently closed",
+          message:
+            input.fulfillment === "pickup"
+              ? "Online ordering is currently closed"
+              : "Delivery is currently unavailable — please choose pickup",
         });
+      }
+
+      // Delivery is quoted server-side — a client-sent fee is never trusted.
+      let delivery: {
+        address: string;
+        zoneId: number | null;
+        zoneName: string;
+        feeKobo: number;
+        addressId?: number | null;
+      } | null = null;
+      if (input.fulfillment === "delivery") {
+        if (!input.deliveryAddress) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Enter the delivery address",
+          });
+        }
+        const quote = resolveDeliveryFee(ordering, input.deliveryZoneId ?? null);
+        if (!quote) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Choose a valid delivery zone",
+          });
+        }
+        delivery = { address: input.deliveryAddress, ...quote };
       }
 
       // A signed-in customer's token IS their identity — the phone on the
@@ -167,6 +212,29 @@ export const webshopRouter = createRouter({
         });
       }
 
+      // Saved-address opt-in (signed-in customers only). Skip the insert when
+      // this is an idempotent retry — the order already exists and we must not
+      // pile up duplicate address rows.
+      if (delivery && ctx.customer && input.saveAddress) {
+        const [existingOrder] = await db
+          .select({ id: orders.id })
+          .from(orders)
+          .where(and(eq(orders.source, "web"), eq(orders.externalId, input.idempotencyKey)))
+          .limit(1);
+        if (!existingOrder) {
+          const [addr] = await db
+            .insert(customerAddresses)
+            .values({
+              customerId: ctx.customer.sub,
+              label: input.addressLabel ?? "Home",
+              address: delivery.address,
+              area: delivery.zoneId === null ? null : delivery.zoneName,
+            })
+            .$returningId();
+          delivery.addressId = addr.id;
+        }
+      }
+
       // Shared core (api/lib/placeOrder.ts): server-side pricing, min-order
       // check, transactional insert, duplicate-key read-back. The WhatsApp
       // bot places orders through the exact same path.
@@ -178,12 +246,16 @@ export const webshopRouter = createRouter({
         lines: input.items,
         idempotencyKey: input.idempotencyKey,
         minOrderKobo: ordering.minOrderKobo,
+        fulfillment: input.fulfillment,
+        delivery: delivery ?? undefined,
       });
       return {
         ok: true as const,
         duplicate: placed.duplicate,
         orderId: placed.orderId,
         orderNo: placed.orderNo,
+        subtotalKobo: placed.subtotalKobo,
+        feeKobo: placed.feeKobo,
         totalKobo: placed.totalKobo,
         prepNoticeMinutes: ordering.prepNoticeMinutes,
       };
@@ -255,6 +327,10 @@ export const webshopRouter = createRouter({
         totalKobo: order.totalKobo,
         /** True once an online payment settled the bill (saleId linked). */
         paid: order.saleId !== null,
+        fulfillment: order.fulfillment,
+        deliveryAddress: order.deliveryAddress,
+        deliveryZone: order.deliveryZone,
+        deliveryFeeKobo: order.deliveryFeeKobo,
         prepNoticeMinutes: ordering.prepNoticeMinutes,
         businessName: business.businessName,
         businessPhone: business.businessPhone,
@@ -485,6 +561,56 @@ export const webshopRouter = createRouter({
     };
   }),
 
+  /** Saved delivery addresses for the signed-in customer (Phase 6). */
+  myAddresses: customerProcedure.query(async ({ ctx }) => {
+    if (overLimit("customerApi", ctx.req, 120, 60_000)) {
+      throw new TRPCError({
+        code: "TOO_MANY_REQUESTS",
+        message: "Too many requests — please wait a moment",
+      });
+    }
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(customerAddresses)
+      .where(eq(customerAddresses.customerId, ctx.customer.sub))
+      .orderBy(desc(customerAddresses.id))
+      .limit(20);
+    return rows.map((a) => ({
+      id: a.id,
+      label: a.label,
+      address: a.address,
+      area: a.area,
+      createdAt: a.createdAt.toISOString(),
+    }));
+  }),
+
+  /** Remove a saved address — old orders keep their frozen address text. */
+  deleteAddress: customerProcedure
+    .input(z.object({ addressId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      if (overLimit("customerApi", ctx.req, 120, 60_000)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many requests — please wait a moment",
+        });
+      }
+      const db = getDb();
+      await db
+        .update(orders)
+        .set({ deliveryAddressId: null })
+        .where(eq(orders.deliveryAddressId, input.addressId));
+      await db
+        .delete(customerAddresses)
+        .where(
+          and(
+            eq(customerAddresses.id, input.addressId),
+            eq(customerAddresses.customerId, ctx.customer.sub),
+          ),
+        );
+      return { ok: true as const };
+    }),
+
   /** Order history for the signed-in customer, newest first. */
   myOrders: customerProcedure
     .input(z.object({ limit: z.number().int().min(1).max(50).default(20) }))
@@ -523,6 +649,8 @@ export const webshopRouter = createRouter({
           orderId: o.id,
           orderNo: o.orderNo,
           status: o.status,
+          fulfillment: o.fulfillment,
+          deliveryFeeKobo: o.deliveryFeeKobo,
           totalKobo: o.totalKobo,
           placedAt: o.createdAt.toISOString(),
           itemCount: own.reduce((n, l) => n + l.quantity, 0),
@@ -691,6 +819,11 @@ export const webshopRouter = createRouter({
         customerPhone: z.string().trim().min(7).max(40),
         notes: z.string().trim().max(500).optional(),
         items: z.array(cartLineSchema).min(1).max(100),
+        fulfillment: z.enum(["pickup", "delivery"]).default("pickup"),
+        deliveryAddress: z.string().trim().min(10).max(255).optional(),
+        deliveryZoneId: z.number().int().positive().nullable().optional(),
+        saveAddress: z.boolean().optional().default(false),
+        addressLabel: z.string().trim().min(2).max(40).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -705,10 +838,15 @@ export const webshopRouter = createRouter({
         .select({ key: settings.key, value: settings.value })
         .from(settings);
       const ordering = toOrderingSettings(rows);
-      if (!ordering.enabled || !ordering.pickupEnabled) {
+      const channelOpen =
+        input.fulfillment === "pickup" ? ordering.pickupEnabled : ordering.deliveryEnabled;
+      if (!ordering.enabled || !channelOpen) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
-          message: "Online ordering is currently closed",
+          message:
+            input.fulfillment === "pickup"
+              ? "Online ordering is currently closed"
+              : "Delivery is currently unavailable — please choose pickup",
         });
       }
       const paystack = toPaystackSettings(rows);
@@ -739,7 +877,48 @@ export const webshopRouter = createRouter({
           message: `Minimum order is ₦${(ordering.minOrderKobo / 100).toLocaleString("en-NG")}`,
         });
       }
+
+      // Same server-side fee rule as placeOrder — the intent freezes the
+      // delivery choice so the settled order can never disagree with the quote.
+      let delivery: {
+        address: string;
+        zoneId: number | null;
+        zoneName: string;
+        feeKobo: number;
+        addressId?: number | null;
+      } | null = null;
+      if (input.fulfillment === "delivery") {
+        if (!input.deliveryAddress) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Enter the delivery address",
+          });
+        }
+        const quote = resolveDeliveryFee(ordering, input.deliveryZoneId ?? null);
+        if (!quote) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Choose a valid delivery zone",
+          });
+        }
+        delivery = { address: input.deliveryAddress, ...quote };
+      }
+      const feeKobo = delivery?.feeKobo ?? 0;
+      const totalKobo = subtotalKobo + feeKobo;
       const linesJson = JSON.stringify(pricedLines);
+      /** Stable comparison shape — addressId is set after the address-book save. */
+      const canonicalDelivery = delivery
+        ? {
+            fulfillment: "delivery",
+            address: delivery.address,
+            zoneId: delivery.zoneId,
+            zoneName: delivery.zoneName,
+            feeKobo: delivery.feeKobo,
+          }
+        : null;
+      let deliveryJson = delivery
+        ? JSON.stringify({ fulfillment: "delivery", ...delivery })
+        : null;
 
       const [existing] = await db
         .select()
@@ -768,10 +947,34 @@ export const webshopRouter = createRouter({
           // A live quote: the cart can't change under a fixed key (the shop
           // regenerates the key on any cart edit), so a mismatch means the
           // MENU moved mid-checkout — ask for a fresh review.
-          if (existing.amountKobo !== subtotalKobo) {
+          const existingDelivery = (() => {
+            if (!existing.deliveryJson) return null;
+            try {
+              const d = JSON.parse(existing.deliveryJson) as {
+                fulfillment?: string;
+                address?: string;
+                zoneId?: number | null;
+                zoneName?: string;
+                feeKobo?: number;
+              };
+              return {
+                fulfillment: d.fulfillment ?? "pickup",
+                address: d.address ?? "",
+                zoneId: d.zoneId ?? null,
+                zoneName: d.zoneName ?? "",
+                feeKobo: d.feeKobo ?? 0,
+              };
+            } catch {
+              return null;
+            }
+          })();
+          if (
+            existing.amountKobo !== totalKobo ||
+            JSON.stringify(existingDelivery) !== JSON.stringify(canonicalDelivery)
+          ) {
             throw new TRPCError({
               code: "BAD_REQUEST",
-              message: "Menu prices changed — please review your order",
+              message: "Order details changed — please review your order",
             });
           }
           return {
@@ -792,7 +995,7 @@ export const webshopRouter = createRouter({
           try {
             init = await initializeTransaction(paystack.secretKey, {
               email: `${phone}@web.royalbitekitchen.ng`,
-              amountKobo: subtotalKobo,
+              amountKobo: totalKobo,
               reference,
               callbackUrl: `${origin}/order/pay/confirm`,
               metadata: { phone, customerName: input.customerName },
@@ -807,7 +1010,8 @@ export const webshopRouter = createRouter({
               reference,
               authorizationUrl: init.authorizationUrl,
               linesJson,
-              amountKobo: subtotalKobo,
+              deliveryJson,
+              amountKobo: totalKobo,
               expiresAt: new Date(Date.now() + PAY_INTENT_TTL_MS),
             })
             .where(eq(paymentIntents.id, existing.id));
@@ -816,7 +1020,7 @@ export const webshopRouter = createRouter({
             mode,
             status: "pending" as const,
             reference,
-            amountKobo: subtotalKobo,
+            amountKobo: totalKobo,
             authorizationUrl: init.authorizationUrl,
           };
         }
@@ -826,7 +1030,8 @@ export const webshopRouter = createRouter({
             reference,
             authorizationUrl: null,
             linesJson,
-            amountKobo: subtotalKobo,
+            deliveryJson,
+            amountKobo: totalKobo,
             expiresAt: new Date(Date.now() + PAY_INTENT_TTL_MS),
           })
           .where(eq(paymentIntents.id, existing.id));
@@ -835,9 +1040,25 @@ export const webshopRouter = createRouter({
           mode,
           status: "pending" as const,
           reference,
-          amountKobo: subtotalKobo,
+          amountKobo: totalKobo,
           authorizationUrl: null,
         };
+      }
+
+      // Address-book opt-in happens once per checkout — only on a FRESH intent
+      // (a live/expired intent already saved it on its first pass).
+      if (delivery && ctx.customer && input.saveAddress) {
+        const [addr] = await db
+          .insert(customerAddresses)
+          .values({
+            customerId: ctx.customer.sub,
+            label: input.addressLabel ?? "Home",
+            address: delivery.address,
+            area: delivery.zoneId === null ? null : delivery.zoneName,
+          })
+          .$returningId();
+        delivery.addressId = addr.id;
+        deliveryJson = JSON.stringify({ fulfillment: "delivery", ...delivery });
       }
 
       // Fresh checkout: insert the intent, then derive its reference from
@@ -851,7 +1072,8 @@ export const webshopRouter = createRouter({
           customerName: input.customerName,
           notes: input.notes || null,
           linesJson,
-          amountKobo: subtotalKobo,
+          deliveryJson,
+          amountKobo: totalKobo,
           expiresAt: new Date(Date.now() + PAY_INTENT_TTL_MS),
         })
         .$returningId();
@@ -862,7 +1084,7 @@ export const webshopRouter = createRouter({
         try {
           const init = await initializeTransaction(paystack.secretKey, {
             email: `${phone}@web.royalbitekitchen.ng`,
-            amountKobo: subtotalKobo,
+            amountKobo: totalKobo,
             reference,
             callbackUrl: `${origin}/order/pay/confirm`,
             metadata: { phone, customerName: input.customerName },
@@ -876,7 +1098,7 @@ export const webshopRouter = createRouter({
             mode,
             status: "pending" as const,
             reference,
-            amountKobo: subtotalKobo,
+            amountKobo: totalKobo,
             authorizationUrl: init.authorizationUrl,
           };
         } catch (err) {
@@ -898,7 +1120,7 @@ export const webshopRouter = createRouter({
         mode,
         status: "pending" as const,
         reference,
-        amountKobo: subtotalKobo,
+        amountKobo: totalKobo,
         authorizationUrl: null,
       };
     }),

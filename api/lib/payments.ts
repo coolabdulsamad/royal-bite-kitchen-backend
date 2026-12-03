@@ -96,6 +96,32 @@ export async function settlePaymentIntent(
 
   const staffId = await onlineStoreUserId(db);
   const lines = JSON.parse(intent.linesJson) as PricedLine[];
+  /** Frozen delivery choice from web checkout (v45) — null for pickup. */
+  const delivery = (() => {
+    if (!intent.deliveryJson) return null;
+    try {
+      const d = JSON.parse(intent.deliveryJson) as {
+        fulfillment?: string;
+        address?: string;
+        zoneId?: number | null;
+        zoneName?: string;
+        feeKobo?: number;
+        addressId?: number | null;
+      };
+      if (d.fulfillment !== "delivery" || !d.address) return null;
+      return {
+        address: d.address,
+        zoneId: d.zoneId ?? null,
+        zoneName: d.zoneName ?? "Other areas",
+        feeKobo: Math.max(0, Math.round(d.feeKobo ?? 0)),
+        addressId: d.addressId ?? null,
+      };
+    } catch {
+      return null;
+    }
+  })();
+  const feeKobo = delivery?.feeKobo ?? 0;
+  const subtotalKobo = intent.amountKobo - feeKobo;
 
   try {
     return await db.transaction(async (tx) => {
@@ -125,6 +151,11 @@ export async function settlePaymentIntent(
           externalId: intent.reference,
           customerName: intent.customerName,
           customerPhone: intent.phone,
+          fulfillment: delivery ? "delivery" : "pickup",
+          deliveryAddress: delivery?.address ?? null,
+          deliveryZone: delivery?.zoneName ?? null,
+          deliveryFeeKobo: feeKobo,
+          deliveryAddressId: delivery?.addressId ?? null,
         })
         .$returningId();
       const orderNo = `ORD-${String(orderRow.id).padStart(6, "0")}`;
@@ -147,8 +178,9 @@ export async function settlePaymentIntent(
         .values({
           receiptNo: "PENDING",
           staffId,
-          subtotalKobo: intent.amountKobo,
+          subtotalKobo,
           discountKobo: 0,
+          deliveryFeeKobo: feeKobo,
           totalKobo: intent.amountKobo,
           clientRef: intent.reference,
         })
