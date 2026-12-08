@@ -475,7 +475,7 @@ export const webshopRouter = createRouter({
         .from(orders)
         .where(eq(orders.orderNo, input.orderNo.trim().toUpperCase()))
         .limit(1);
-      if (!order || (order.source !== "web" && order.source !== "whatsapp")) {
+      if (!order || (order.source !== "web" && order.source !== "whatsapp" && order.source !== "instagram")) {
         throw notFound();
       }
       // Compare on the last 10 digits — customers type 0803…, +234 803…, etc.
@@ -1056,7 +1056,7 @@ export const webshopRouter = createRouter({
       .from(orders)
       .where(
         and(
-          inArray(orders.source, ["web", "whatsapp"]),
+          inArray(orders.source, ["web", "whatsapp", "instagram"]),
           like(orders.customerPhone, `%${ctx.customer.phone.slice(-10)}`),
         ),
       );
@@ -1305,7 +1305,7 @@ export const webshopRouter = createRouter({
         .from(orders)
         .where(
           and(
-            inArray(orders.source, ["web", "whatsapp"]),
+            inArray(orders.source, ["web", "whatsapp", "instagram"]),
             like(orders.customerPhone, `%${last10}`),
           ),
         )

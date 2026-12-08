@@ -4,14 +4,22 @@ import { desc, eq, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { permProcedure, superadminProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
-import { settings, whatsappMessages, whatsappSessions } from "@db/schema";
+import {
+  instagramMessages,
+  instagramSessions,
+  settings,
+  whatsappMessages,
+  whatsappSessions,
+} from "@db/schema";
 import {
   bankTransferIsReady,
   googleAuthIsLive,
+  instagramIsLive,
   maskSecret,
   paystackIsLive,
   toBankTransferSettings,
   toGoogleAuthSettings,
+  toInstagramSettings,
   toOrderingSettings,
   toPaystackSettings,
   toWhatsappSettings,
@@ -26,6 +34,7 @@ const updateInput = z.object({
   pickupEnabled: z.boolean(),
   deliveryEnabled: z.boolean(),
   whatsappEnabled: z.boolean(),
+  instagramEnabled: z.boolean().optional().default(false),
   /** Free-text service window, e.g. "09:00 – 21:00" (empty = always open). */
   hours: z.string().trim().max(60),
   minOrderNaira: z.number().min(0).max(1_000_000),
@@ -56,6 +65,7 @@ export const orderingRouter = createRouter({
         ["ordering_pickup_enabled", input.pickupEnabled ? "true" : "false"],
         ["ordering_delivery_enabled", input.deliveryEnabled ? "true" : "false"],
         ["ordering_whatsapp_enabled", input.whatsappEnabled ? "true" : "false"],
+        ["ordering_instagram_enabled", input.instagramEnabled ? "true" : "false"],
         ["ordering_hours", input.hours],
         ["ordering_min_order_kobo", String(Math.round(input.minOrderNaira * 100))],
         ["ordering_delivery_fee_kobo", String(Math.round(input.deliveryFeeNaira * 100))],
@@ -75,7 +85,8 @@ export const orderingRouter = createRouter({
           `Ordering ${input.enabled ? "ENABLED" : "disabled"} — ` +
           `pickup ${input.pickupEnabled ? "on" : "off"}, delivery ${input.deliveryEnabled ? "on" : "off"} ` +
           `(fee ${formatNaira(Math.round(input.deliveryFeeNaira * 100))}), ` +
-          `whatsapp ${input.whatsappEnabled ? "on" : "off"}, min order ${formatNaira(Math.round(input.minOrderNaira * 100))}, ` +
+          `whatsapp ${input.whatsappEnabled ? "on" : "off"}, instagram ${input.instagramEnabled ? "on" : "off"}, ` +
+          `min order ${formatNaira(Math.round(input.minOrderNaira * 100))}, ` +
           `hours "${input.hours || "always"}", prep notice ${input.prepNoticeMinutes} min`,
       });
       const rows = await db
@@ -482,6 +493,169 @@ export const orderingRouter = createRouter({
         actor: ctx.staff,
         action: "ordering.whatsapp_help",
         entityType: "whatsapp_session",
+        entityId: input.sessionId,
+        detail: "Talk-to-staff request marked handled",
+      });
+      return { ok: true as const };
+    }),
+
+  /**
+   * Instagram bot configuration (v54) — SUPERADMIN ONLY. Same masked-secret
+   * pattern as WhatsApp: reads return tokens masked (last 4), and saving an
+   * empty/blank field keeps the stored value.
+   */
+  instagramSettings: superadminProcedure.query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({ key: settings.key, value: settings.value })
+      .from(settings);
+    const ig = toInstagramSettings(rows);
+    return {
+      pageId: ig.pageId,
+      username: ig.username,
+      verifyToken: ig.verifyToken,
+      welcomeText: ig.welcomeText,
+      accessTokenMasked: maskSecret(ig.accessToken),
+      appSecretMasked: maskSecret(ig.appSecret),
+      hasAccessToken: ig.accessToken.length > 0,
+      hasAppSecret: ig.appSecret.length > 0,
+      /** Live = real Meta credentials stored; otherwise the bot log is the outbox. */
+      live: instagramIsLive(ig),
+    };
+  }),
+
+  updateInstagram: superadminProcedure
+    .input(
+      z.object({
+        pageId: z.string().trim().max(40),
+        username: z.string().trim().max(40),
+        verifyToken: z.string().trim().max(120),
+        welcomeText: z.string().trim().min(10).max(500),
+        /** Blank = keep the stored secret (masked form round-trip safe). */
+        accessToken: z.string().trim().max(300).optional().default(""),
+        appSecret: z.string().trim().max(120).optional().default(""),
+        clearAccessToken: z.boolean().optional().default(false),
+        clearAppSecret: z.boolean().optional().default(false),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const pairs: [SettingKey, string][] = [
+        ["instagram_page_id", input.pageId],
+        ["instagram_username", input.username],
+        ["instagram_verify_token", input.verifyToken],
+        ["instagram_welcome_text", input.welcomeText],
+      ];
+      const notes: string[] = [];
+      if (input.clearAccessToken) {
+        pairs.push(["instagram_access_token", ""]);
+        notes.push("access token REMOVED");
+      } else if (input.accessToken.length > 0) {
+        pairs.push(["instagram_access_token", input.accessToken]);
+        notes.push("access token updated");
+      }
+      if (input.clearAppSecret) {
+        pairs.push(["instagram_app_secret", ""]);
+        notes.push("app secret REMOVED");
+      } else if (input.appSecret.length > 0) {
+        pairs.push(["instagram_app_secret", input.appSecret]);
+        notes.push("app secret updated");
+      }
+      for (const [key, value] of pairs) {
+        await db
+          .insert(settings)
+          .values({ key, value, updatedById: ctx.staff.sub })
+          .onDuplicateKeyUpdate({ set: { value, updatedById: ctx.staff.sub } });
+      }
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.instagram",
+        entityType: "settings",
+        detail: `Instagram bot settings updated${notes.length ? ` — ${notes.join(", ")}` : ""}`,
+      });
+      const rows = await db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings);
+      const ig = toInstagramSettings(rows);
+      return {
+        pageId: ig.pageId,
+        username: ig.username,
+        verifyToken: ig.verifyToken,
+        welcomeText: ig.welcomeText,
+        accessTokenMasked: maskSecret(ig.accessToken),
+        appSecretMasked: maskSecret(ig.appSecret),
+        hasAccessToken: ig.accessToken.length > 0,
+        hasAppSecret: ig.appSecret.length > 0,
+        live: instagramIsLive(ig),
+      };
+    }),
+
+  /**
+   * Instagram conversation log + open "talk to staff" flags — the staff-side
+   * window into the bot. In dev mode this log IS the outbox (replies are
+   * recorded here instead of going to Meta).
+   */
+  instagramLog: permProcedure("ordering", "view")
+    .input(
+      z
+        .object({
+          igSid: z.string().trim().max(40).nullish(),
+          limit: z.number().int().min(1).max(200).nullish(),
+        })
+        .nullish(),
+    )
+    .query(async ({ input }) => {
+      const db = getDb();
+      const limit = input?.limit ?? 60;
+      const igSid = input?.igSid ? input.igSid.replace(/\D/g, "") : "";
+      const messageRows = await db
+        .select()
+        .from(instagramMessages)
+        .where(igSid ? eq(instagramMessages.igSid, igSid) : undefined)
+        .orderBy(desc(instagramMessages.id))
+        .limit(limit);
+      const helpRows = await db
+        .select({
+          id: instagramSessions.id,
+          igSid: instagramSessions.igSid,
+          phone: instagramSessions.phone,
+          updatedAt: instagramSessions.updatedAt,
+        })
+        .from(instagramSessions)
+        .where(sql`${instagramSessions.needsStaff}`)
+        .orderBy(desc(instagramSessions.updatedAt))
+        .limit(20);
+      return {
+        messages: messageRows.map((m) => ({
+          id: m.id,
+          igSid: m.igSid,
+          direction: m.direction,
+          kind: m.kind,
+          body: m.body,
+          createdAt: m.createdAt.toISOString(),
+        })),
+        helpRequests: helpRows.map((h) => ({
+          sessionId: h.id,
+          igSid: h.igSid,
+          phone: h.phone,
+          updatedAt: h.updatedAt.toISOString(),
+        })),
+      };
+    }),
+
+  /** Mark an Instagram "talk to staff" flag handled. */
+  resolveInstagramHelp: permProcedure("ordering", "manage")
+    .input(z.object({ sessionId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      await db
+        .update(instagramSessions)
+        .set({ needsStaff: false })
+        .where(eq(instagramSessions.id, input.sessionId));
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "ordering.instagram_help",
+        entityType: "instagram_session",
         entityId: input.sessionId,
         detail: "Talk-to-staff request marked handled",
       });

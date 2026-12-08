@@ -190,6 +190,13 @@
       "when": 1796515200000,
       "tag": "0026_customer_auth_addresses",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "5",
+      "when": 1796601600000,
+      "tag": "0027_instagram_bot",
+      "breakpoints": true
     }
   ]
 }

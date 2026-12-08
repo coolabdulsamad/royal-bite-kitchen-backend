@@ -57,9 +57,12 @@ export interface DeliveryQuote {
 export async function placeChannelOrder(
   db: Db,
   args: {
-    source: "web" | "whatsapp";
+    source: "web" | "whatsapp" | "instagram";
     /** Canonical digits-only phone (already normalized by the caller). */
     phone: string;
+    /** Instagram-scoped sender id for bot orders (v54) — stored so status
+     *  notifications can reach the customer after their session expires. */
+    instagramSid?: string;
     customerName: string;
     notes?: string;
     lines: OrderLineInput[];
@@ -96,6 +99,7 @@ export async function placeChannelOrder(
           externalId: args.idempotencyKey,
           customerName: args.customerName,
           customerPhone: args.phone,
+          customerInstagramSid: args.instagramSid ?? null,
           fulfillment,
           deliveryAddress:
             fulfillment === "delivery" ? (args.delivery?.address ?? null) : null,

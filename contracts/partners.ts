@@ -20,7 +20,14 @@ export const PARTNER_LABEL: Record<PartnerProvider, string> = {
  * Everywhere an order can come from: the till, delivery partners, or the
  * customer-facing channels (web ordering site, WhatsApp bot).
  */
-export const ORDER_SOURCES = ["pos", "glovo", "chowdeck", "web", "whatsapp"] as const;
+export const ORDER_SOURCES = [
+  "pos",
+  "glovo",
+  "chowdeck",
+  "web",
+  "whatsapp",
+  "instagram",
+] as const;
 export type OrderSource = (typeof ORDER_SOURCES)[number];
 
 /** Order source labels — "pos" is a counter/till order. */
@@ -30,6 +37,7 @@ export const ORDER_SOURCE_LABEL: Record<OrderSource, string> = {
   chowdeck: "Chowdeck",
   web: "Web",
   whatsapp: "WhatsApp",
+  instagram: "Instagram",
 };
 
 export interface PartnerOrderLine {

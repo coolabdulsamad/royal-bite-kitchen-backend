@@ -31,8 +31,8 @@ const rangeInput = z.object({
 const salesFilterInput = rangeInput.extend({
   staffId: z.number().int().positive().nullish(),
   method: z.enum(["cash", "bank_pos", "transfer"]).nullish(),
-  /** Order channel: pos / glovo / chowdeck / web / whatsapp. */
-  channel: z.enum(["pos", "glovo", "chowdeck", "web", "whatsapp"]).nullish(),
+  /** Order channel: pos / glovo / chowdeck / web / whatsapp / instagram. */
+  channel: z.enum(["pos", "glovo", "chowdeck", "web", "whatsapp", "instagram"]).nullish(),
 });
 
 /** [fromStart, toExclusive) using server-local midnights (app convention). */
@@ -64,7 +64,7 @@ function salesFiltered(
   toEnd: Date,
   staffId?: number | null,
   method?: "cash" | "bank_pos" | "transfer" | null,
-  channel?: "pos" | "glovo" | "chowdeck" | "web" | "whatsapp" | null,
+  channel?: "pos" | "glovo" | "chowdeck" | "web" | "whatsapp" | "instagram" | null,
 ) {
   const conds = [salesInRange(fromStart, toEnd)];
   if (staffId) conds.push(eq(sales.staffId, staffId));
@@ -731,7 +731,7 @@ export const reportsRouter = createRouter({
     const db = getDb();
     const { fromStart, toEnd } = rangeBounds(input);
     const ownDelivery = and(
-      inArray(orders.source, ["web", "whatsapp"]),
+      inArray(orders.source, ["web", "whatsapp", "instagram"]),
       eq(orders.fulfillment, "delivery"),
       gte(orders.createdAt, fromStart),
       lt(orders.createdAt, toEnd),

@@ -2,7 +2,15 @@ import { desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { createRouter } from "../middleware";
 import { authedProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
-import { expenses, orderItems, orders, stockItems, users, whatsappSessions } from "@db/schema";
+import {
+  expenses,
+  instagramSessions,
+  orderItems,
+  orders,
+  stockItems,
+  users,
+  whatsappSessions,
+} from "@db/schema";
 import { roleHas } from "../permissions";
 import type { StaffRole } from "@contracts/roles";
 
@@ -108,6 +116,21 @@ export const notificationsRouter = createRouter({
           .limit(10)
       : [];
 
+    // Instagram customers who asked for a person (v54) — same treatment.
+    const instagramHelpRows = canOrders
+      ? await db
+          .select({
+            id: instagramSessions.id,
+            igSid: instagramSessions.igSid,
+            phone: instagramSessions.phone,
+            updatedAt: instagramSessions.updatedAt,
+          })
+          .from(instagramSessions)
+          .where(sql`${instagramSessions.needsStaff}`)
+          .orderBy(desc(instagramSessions.updatedAt))
+          .limit(10)
+      : [];
+
     return {
       now: new Date().toISOString(),
       orders: orderRows.map((r) => {
@@ -143,6 +166,12 @@ export const notificationsRouter = createRouter({
       })),
       whatsappHelp: whatsappHelpRows.map((r) => ({
         sessionId: r.id,
+        phone: r.phone,
+        updatedAt: r.updatedAt.toISOString(),
+      })),
+      instagramHelp: instagramHelpRows.map((r) => ({
+        sessionId: r.id,
+        igSid: r.igSid,
         phone: r.phone,
         updatedAt: r.updatedAt.toISOString(),
       })),

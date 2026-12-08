@@ -12,6 +12,7 @@ import {
 } from "@contracts/orders";
 import { priceOrderLines, type ModifierSnapshot } from "../pricing";
 import { notifyWhatsAppOrderStatus } from "../lib/whatsappBot";
+import { notifyInstagramOrderStatus } from "../lib/instagramBot";
 import { logEvent } from "../audit";
 
 const lineSchema = z.object({
@@ -319,6 +320,7 @@ export const ordersRouter = createRouter({
         realStatus === "delivered"
       ) {
         void notifyWhatsAppOrderStatus(db, { orderId: input.orderId, event: realStatus });
+        void notifyInstagramOrderStatus(db, { orderId: input.orderId, event: realStatus });
       }
       return { ok: true as const, orderId: input.orderId, status: realStatus };
     }),
@@ -480,6 +482,7 @@ export const ordersRouter = createRouter({
       const realStatus = after?.status ?? input.to;
       if (realStatus === "delivering" || realStatus === "delivered") {
         void notifyWhatsAppOrderStatus(db, { orderId: input.orderId, event: realStatus });
+        void notifyInstagramOrderStatus(db, { orderId: input.orderId, event: realStatus });
       }
       return { ok: true as const, orderId: input.orderId, status: realStatus };
     }),
@@ -542,6 +545,11 @@ export const ordersRouter = createRouter({
       }
       // Let a WhatsApp customer know their order was cancelled (best-effort).
       void notifyWhatsAppOrderStatus(db, {
+        orderId: order.id,
+        event: "cancelled",
+        reason: input.reason,
+      });
+      void notifyInstagramOrderStatus(db, {
         orderId: order.id,
         event: "cancelled",
         reason: input.reason,

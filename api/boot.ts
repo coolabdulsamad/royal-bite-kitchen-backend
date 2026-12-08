@@ -11,6 +11,7 @@ import { REQUEST_ID_HEADER, runWithRequestId } from "./lib/requestcontext";
 import { partnerWebhooks } from "./routes/partnerWebhooks";
 import { paystackWebhook } from "./routes/paystackWebhook";
 import { whatsappWebhook } from "./routes/whatsappWebhook";
+import { instagramWebhook } from "./routes/instagramWebhook";
 
 const app = new Hono<{ Bindings: HttpBindings }>();
 
@@ -120,8 +121,8 @@ app.post(
   bodyLimit({ maxSize: 64 * 1024, onError: (c) => c.body(null, 413) }),
   handleClientLog,
 );
-// Payment + delivery-partner + WhatsApp webhooks — server-to-server REST.
-// paystackWebhook and whatsappWebhook are mounted FIRST so their fixed paths
+// Payment + delivery-partner + chat-bot webhooks — server-to-server REST.
+// The fixed-path webhooks are mounted FIRST so their paths
 // win over partnerWebhooks' /:provider catch-all (Hono matches in mount order).
 app.use(
   "/api/webhooks/*",
@@ -129,6 +130,7 @@ app.use(
 );
 app.route("/api/webhooks", paystackWebhook);
 app.route("/api/webhooks", whatsappWebhook);
+app.route("/api/webhooks", instagramWebhook);
 app.route("/api/webhooks", partnerWebhooks);
 app.all("/api/*", (c) => c.json({ error: "Not Found" }, 404));
 

@@ -659,7 +659,14 @@ export const orders = mysqlTable(
     cancelReason: varchar("cancel_reason", { length: 255 }),
     // --------------------------------------------------- delivery partner
     /** Where this order came from. "pos" = taken on a till. */
-    source: mysqlEnum("source", ["pos", "glovo", "chowdeck", "web", "whatsapp"])
+    source: mysqlEnum("source", [
+      "pos",
+      "glovo",
+      "chowdeck",
+      "web",
+      "whatsapp",
+      "instagram",
+    ])
       .notNull()
       .default("pos"),
     /** Partner's own order id — unique per source, makes webhooks idempotent.
@@ -671,6 +678,9 @@ export const orders = mysqlTable(
     }).references(() => partnerConnections.id),
     customerName: varchar("customer_name", { length: 120 }),
     customerPhone: varchar("customer_phone", { length: 40 }),
+    /** Instagram-scoped sender id for bot orders — lets us message the
+     *  customer back long after their chat session expired (v54). */
+    customerInstagramSid: varchar("customer_instagram_sid", { length: 40 }),
     deliveryAddress: varchar("delivery_address", { length: 255 }),
     // ------------------------------------- own delivery (v45 / Phase 6)
     /** How the food reaches the customer (partner orders backfilled to delivery). */
@@ -1131,3 +1141,70 @@ export const whatsappOptouts = mysqlTable("whatsapp_optouts", {
 
 export type WhatsappSession = typeof whatsappSessions.$inferSelect;
 export type WhatsappMessage = typeof whatsappMessages.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Instagram ordering bot (v54) — same design as the WhatsApp bot, but keyed
+// by Instagram-scoped sender id (ig_sid) instead of phone: Meta never shares
+// the customer's phone on Instagram, so the bot collects it at checkout and
+// stores it on the session + the order. instagram_messages doubles as the
+// dev-mode outbox when no live credentials are stored; instagram_optouts
+// honors STOP.
+// ---------------------------------------------------------------------------
+
+export const instagramSessions = mysqlTable(
+  "instagram_sessions",
+  {
+    id: serial("id").primaryKey(),
+    /** Instagram-scoped sender id (digits only, assigned by Meta). */
+    igSid: varchar("ig_sid", { length: 40 }).notNull().unique(),
+    /** Phone the customer typed at checkout — null until then. */
+    phone: varchar("phone", { length: 20 }),
+    /** State machine position: start | menu | items | item | qty | cart |
+     *  checkout_name | checkout_phone | fulfillment | zone |
+     *  checkout_address | confirm. */
+    state: varchar("state", { length: 40 }).notNull().default("start"),
+    /** Cart lines JSON — OrderLineInput[] {itemId, quantity, optionIds}. */
+    cartJson: text("cart_json").notNull(),
+    /** Flow context JSON — current category/item, modifier picks, name… */
+    contextJson: text("context_json").notNull(),
+    /** "Talk to staff" flag — surfaces in the staff notification feed. */
+    needsStaff: boolean("needs_staff").notNull().default(false),
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+  },
+  (table) => [
+    index("instagram_sessions_expires_idx").on(table.expiresAt),
+    index("instagram_sessions_needs_staff_idx").on(table.needsStaff),
+    index("instagram_sessions_phone_idx").on(table.phone),
+  ],
+);
+
+export const instagramMessages = mysqlTable(
+  "instagram_messages",
+  {
+    id: serial("id").primaryKey(),
+    igSid: varchar("ig_sid", { length: 40 }).notNull(),
+    direction: mysqlEnum("direction", ["in", "out"]).notNull(),
+    /** text | quick | notification */
+    kind: varchar("kind", { length: 20 }).notNull().default("text"),
+    /** Meta's mid on inbound messages — unique so retries dedupe. */
+    igMessageId: varchar("ig_message_id", { length: 80 }),
+    /** Human-readable body (what the customer said / what the bot sent). */
+    body: text("body").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("instagram_messages_ig_id_unique").on(table.igMessageId),
+    index("instagram_messages_ig_sid_idx").on(table.igSid),
+    index("instagram_messages_created_idx").on(table.createdAt),
+  ],
+);
+
+export const instagramOptouts = mysqlTable("instagram_optouts", {
+  igSid: varchar("ig_sid", { length: 40 }).primaryKey(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type InstagramSession = typeof instagramSessions.$inferSelect;
+export type InstagramMessage = typeof instagramMessages.$inferSelect;

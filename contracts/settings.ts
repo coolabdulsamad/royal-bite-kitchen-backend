@@ -14,6 +14,7 @@ export const SETTING_KEYS = [
   "ordering_pickup_enabled",
   "ordering_delivery_enabled",
   "ordering_whatsapp_enabled",
+  "ordering_instagram_enabled",
   "ordering_hours",
   "ordering_min_order_kobo",
   "ordering_delivery_fee_kobo",
@@ -41,6 +42,13 @@ export const SETTING_KEYS = [
   "bank_transfer_account_name",
   // ------------------------------------------------- social sign-in (v49)
   "google_client_id",
+  // ------------------------------------------------- Instagram bot (v54)
+  "instagram_page_id",
+  "instagram_access_token",
+  "instagram_app_secret",
+  "instagram_verify_token",
+  "instagram_username",
+  "instagram_welcome_text",
 ] as const;
 
 export type SettingKey = (typeof SETTING_KEYS)[number];
@@ -67,6 +75,13 @@ export const SUPERADMIN_SETTING_KEYS: readonly SettingKey[] = [
   "bank_transfer_account_name",
   // Google sign-in client id — public by nature, but superadmin-managed (v49).
   "google_client_id",
+  // Instagram Messaging credentials — superadmin only, secrets masked (v54).
+  "instagram_page_id",
+  "instagram_access_token",
+  "instagram_app_secret",
+  "instagram_verify_token",
+  "instagram_username",
+  "instagram_welcome_text",
 ];
 
 export interface BusinessSettings {
@@ -109,6 +124,7 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   ordering_pickup_enabled: "Pickup orders",
   ordering_delivery_enabled: "Delivery orders",
   ordering_whatsapp_enabled: "WhatsApp ordering",
+  ordering_instagram_enabled: "Instagram ordering",
   ordering_hours: "Ordering hours",
   ordering_min_order_kobo: "Minimum order",
   ordering_delivery_fee_kobo: "Delivery fee",
@@ -131,6 +147,12 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   bank_transfer_account_number: "Account number",
   bank_transfer_account_name: "Account name",
   google_client_id: "Google sign-in client ID",
+  instagram_page_id: "Instagram page / account ID",
+  instagram_access_token: "Instagram access token",
+  instagram_app_secret: "Instagram app secret",
+  instagram_verify_token: "Instagram webhook verify token",
+  instagram_username: "Instagram username",
+  instagram_welcome_text: "Instagram welcome message",
 };
 
 /** Online-ordering configuration (public web shop + WhatsApp channels). */
@@ -140,6 +162,7 @@ export interface OrderingSettings {
   pickupEnabled: boolean;
   deliveryEnabled: boolean;
   whatsappEnabled: boolean;
+  instagramEnabled: boolean;
   /** Free-text service window shown to customers, e.g. "09:00 – 21:00". */
   hours: string;
   minOrderKobo: number;
@@ -164,6 +187,7 @@ export const DEFAULT_ORDERING_SETTINGS: OrderingSettings = {
   pickupEnabled: true,
   deliveryEnabled: false,
   whatsappEnabled: false,
+  instagramEnabled: false,
   hours: "",
   minOrderKobo: 0,
   deliveryFeeKobo: 0,
@@ -209,6 +233,7 @@ export function toOrderingSettings(
     pickupEnabled: map.get("ordering_pickup_enabled") !== "false",
     deliveryEnabled: map.get("ordering_delivery_enabled") === "true",
     whatsappEnabled: map.get("ordering_whatsapp_enabled") === "true",
+    instagramEnabled: map.get("ordering_instagram_enabled") === "true",
     hours: (map.get("ordering_hours") ?? "").slice(0, 60),
     minOrderKobo: kobo("ordering_min_order_kobo", 0),
     deliveryFeeKobo: kobo("ordering_delivery_fee_kobo", 0),
@@ -348,6 +373,58 @@ export function toWhatsappSettings(
  */
 export function whatsappIsLive(s: WhatsAppSettings): boolean {
   return s.accessToken.length > 0 && s.phoneNumberId.length > 0;
+}
+
+/** Instagram Messaging configuration (v54 bot) — Meta Graph API. */
+export interface InstagramSettings {
+  /** Instagram Business Account id (the sender identity — "me" on the API). */
+  pageId: string;
+  /** Page access token with instagram_manage_messages — NEVER leaves the API. */
+  accessToken: string;
+  /** Meta app secret — signs inbound webhooks (X-Hub-Signature-256). */
+  appSecret: string;
+  /** Shared secret for the webhook GET handshake (we choose it, Meta echoes it). */
+  verifyToken: string;
+  /** Display handle customers DM (e.g. @royalbitekitchen). */
+  username: string;
+  /** First message a new chatter receives (editable, 500 chars max). */
+  welcomeText: string;
+}
+
+export const DEFAULT_INSTAGRAM_SETTINGS: InstagramSettings = {
+  pageId: "",
+  accessToken: "",
+  appSecret: "",
+  verifyToken: "",
+  username: "",
+  welcomeText:
+    "Welcome to Royal Bite Kitchen! 🍽️ Reply MENU to browse and order, STATUS <order no> to track an order, or STAFF to talk to a person.",
+};
+
+/** Parse Instagram settings out of raw settings rows. */
+export function toInstagramSettings(
+  rows: { key: string; value: string }[],
+): InstagramSettings {
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    pageId: (map.get("instagram_page_id") ?? "").trim(),
+    accessToken: (map.get("instagram_access_token") ?? "").trim(),
+    appSecret: (map.get("instagram_app_secret") ?? "").trim(),
+    verifyToken: (map.get("instagram_verify_token") ?? "").trim(),
+    username: (map.get("instagram_username") ?? "").trim().slice(0, 40),
+    welcomeText: (
+      map.get("instagram_welcome_text") || DEFAULT_INSTAGRAM_SETTINGS.welcomeText
+    ).slice(0, 500),
+  };
+}
+
+/**
+ * Live = credentials to actually reach Meta are stored. Without them the bot
+ * still runs the full conversation, but outbound replies are only recorded
+ * in the message log (dev mode — same idea as the WhatsApp bot).
+ */
+export function instagramIsLive(s: InstagramSettings): boolean {
+  return s.accessToken.length > 0 && s.pageId.length > 0;
 }
 
 /** Manual bank-transfer payment details shown at checkout (v49). */
