@@ -9,7 +9,14 @@ let instance: ReturnType<typeof drizzle<typeof fullSchema>>;
 
 export function getDb() {
   if (!instance) {
-    instance = drizzle(env.databaseUrl, {
+    // MySQL 8 (Railway) uses caching_sha2_password, which mysql2 can only do
+    // over TLS — and Railway's cert is self-signed, so verification is off.
+    // Dev TiDB has no TLS at all, so enable it only when asked (DB_SSL=true).
+    instance = drizzle({
+      connection: {
+        uri: env.databaseUrl,
+        ...(process.env.DB_SSL === "true" ? { ssl: { rejectUnauthorized: false } } : {}),
+      },
       mode: "planetscale",
       schema: fullSchema,
     });

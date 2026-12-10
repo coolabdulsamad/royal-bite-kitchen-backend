@@ -40,6 +40,7 @@ import {
   type OrderingSettings,
 } from "@contracts/settings";
 import { formatNaira } from "@contracts/money";
+import { formatEtaRange, riderLegMinutes } from "@contracts/orders";
 import { sendMessage, type IgOutbound, type IgQuickReply } from "./instagram";
 import { loadPublicMenu, type PublicMenuCategory, type PublicMenuItem } from "./publicMenu";
 import { placeChannelOrder, isDuplicateKey } from "./placeOrder";
@@ -439,6 +440,10 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
   }
   const feeKobo = quote?.feeKobo ?? 0;
   const totalKobo = priced.subtotalKobo + feeKobo;
+  // ETA line (v57): pickup = kitchen prep; delivery = prep + zone travel.
+  const etaMinutes = quote
+    ? env.prepNoticeMinutes + quote.etaMinutes
+    : env.prepNoticeMinutes;
   await reply(db, env.ig, session.igSid, {
     text:
       `Please confirm 🙏\n\n${lines.join("\n")}\n\n` +
@@ -446,9 +451,11 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
       (quote
         ? `*Delivery (${quote.zoneName}): ${formatNaira(feeKobo)}*\n` +
           `*Total: ${formatNaira(totalKobo)}*\n` +
-          `Name: ${session.ctx.name}\nPhone: ${session.ctx.phone}\nDeliver to: ${session.ctx.address}`
+          `Name: ${session.ctx.name}\nPhone: ${session.ctx.phone}\nDeliver to: ${session.ctx.address}\n` +
+          `Estimated delivery time: *${formatEtaRange(etaMinutes)}* ⏱️`
         : `*Total: ${formatNaira(totalKobo)}*\n` +
-          `Name: ${session.ctx.name}\nPhone: ${session.ctx.phone}\nPickup at ${env.businessName}`) +
+          `Name: ${session.ctx.name}\nPhone: ${session.ctx.phone}\nPickup at ${env.businessName}\n` +
+          `Ready in about ${formatEtaRange(etaMinutes)} ⏱️`) +
       `\n\nPay when ${quote ? "the rider arrives" : "you collect"} — cash, card or transfer.`,
     quickReplies: [
       { title: "✅ Place order", payload: "confirm" },
@@ -490,10 +497,17 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
               zoneId: quote.zoneId,
               zoneName: quote.zoneName,
               feeKobo: quote.feeKobo,
+              etaMinutes: quote.etaMinutes,
             }
           : undefined,
+      prepNoticeMinutes: env.prepNoticeMinutes,
     });
     session.ctx.lastOrderNo = placed.orderNo;
+    const etaLine = placed.etaMinutes
+      ? fulfillment === "delivery"
+        ? `Estimated delivery time: *${formatEtaRange(placed.etaMinutes)}* ⏱️\n`
+        : `Ready in about *${formatEtaRange(placed.etaMinutes)}* ⏱️\n`
+      : "";
     await reply(db, env.ig, session.igSid, {
       text:
         `🎉 Order *${placed.orderNo}* confirmed${placed.duplicate ? " (already placed)" : ""}!\n\n` +
@@ -501,9 +515,10 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
           ? `Items: ${formatNaira(placed.subtotalKobo)}\nDelivery: ${formatNaira(placed.feeKobo)}\n`
           : "") +
         `Total: ${formatNaira(placed.totalKobo)} — pay ${fulfillment === "delivery" ? "the rider on arrival" : "at pickup"}.\n` +
+        etaLine +
         (fulfillment === "delivery"
           ? `Deliver to: ${session.ctx.address}\n`
-          : `Ready in about ${env.prepNoticeMinutes} minutes. `) +
+          : "") +
         `We'll message you here as it moves.` +
         `\n\nTrack it anytime: type STATUS ${placed.orderNo}\n` +
         `or visit ${env.origin}/order/track?no=${placed.orderNo}`,
@@ -1076,6 +1091,7 @@ export async function notifyInstagramOrderStatus(
         source: orders.source,
         customerInstagramSid: orders.customerInstagramSid,
         fulfillment: orders.fulfillment,
+        etaMinutes: orders.etaMinutes,
       })
       .from(orders)
       .where(eq(orders.id, args.orderId))
@@ -1093,15 +1109,25 @@ export async function notifyInstagramOrderStatus(
 
     const rows = await db.select({ key: settings.key, value: settings.value }).from(settings);
     const ig = toInstagramSettings(rows);
+    const ordering = toOrderingSettings(rows);
+    const eta = order.etaMinutes ?? null;
+    const etaSuffix =
+      eta === null
+        ? ""
+        : args.event === "delivering"
+          ? ` ETA: *${formatEtaRange(riderLegMinutes(eta, ordering.prepNoticeMinutes))}* ⏱️`
+          : args.event === "ready" && order.fulfillment === "delivery"
+            ? ` ETA: *${formatEtaRange(eta)}* ⏱️`
+            : "";
     const body =
       args.event === "preparing"
         ? `👨‍🍳 Good news — the kitchen just started on order *${order.orderNo}*!`
         : args.event === "ready"
           ? order.fulfillment === "delivery"
-            ? `✅ Order *${order.orderNo}* is READY — we're handing it to a rider shortly.`
+            ? `✅ Order *${order.orderNo}* is READY — we're handing it to a rider shortly.${etaSuffix}`
             : `✅ Order *${order.orderNo}* is READY for pickup — come on over!`
           : args.event === "delivering"
-            ? `🛵 Order *${order.orderNo}* is on the way — our rider is heading to you.`
+            ? `🛵 Order *${order.orderNo}* is on the way — our rider is heading to you.${etaSuffix}`
             : args.event === "delivered"
               ? `📦 Order *${order.orderNo}* has been delivered. Enjoy!`
               : `❌ Order *${order.orderNo}* was cancelled${args.reason ? ` (${args.reason})` : ""}. Sorry — call us if this looks wrong.`;

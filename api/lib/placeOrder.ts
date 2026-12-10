@@ -42,6 +42,8 @@ export interface ChannelOrderResult {
   subtotalKobo: number;
   feeKobo: number;
   totalKobo: number;
+  /** ETA point estimate stored on the order (null on duplicate reads). */
+  etaMinutes: number | null;
   pricedLines: PricedLine[];
 }
 
@@ -51,6 +53,8 @@ export interface DeliveryQuote {
   zoneId: number | null;
   zoneName: string;
   feeKobo: number;
+  /** Rider travel estimate to this zone, in minutes (v57 ETA display). */
+  etaMinutes?: number;
   addressId?: number | null;
 }
 
@@ -71,6 +75,9 @@ export async function placeChannelOrder(
     /** Defaults to pickup — delivery adds its fee to the order total. */
     fulfillment?: "pickup" | "delivery";
     delivery?: DeliveryQuote;
+    /** Kitchen prep notice in minutes — the ETA stored on the order is prep
+     *  + zone travel (delivery) or prep alone (pickup) (v57). */
+    prepNoticeMinutes?: number;
   },
 ): Promise<ChannelOrderResult> {
   const { pricedLines, subtotalKobo } = await priceOrderLines(db, args.lines);
@@ -85,6 +92,13 @@ export async function placeChannelOrder(
   const feeKobo = fulfillment === "delivery" ? (args.delivery?.feeKobo ?? 0) : 0;
   const totalKobo = subtotalKobo + feeKobo;
   const label = args.customerName.slice(0, 64);
+  const prepMinutes = Math.max(0, args.prepNoticeMinutes ?? 0);
+  const etaMinutes =
+    fulfillment === "delivery"
+      ? prepMinutes + Math.max(5, args.delivery?.etaMinutes ?? 25)
+      : prepMinutes > 0
+        ? prepMinutes
+        : null;
   try {
     const created = await db.transaction(async (tx) => {
       const [row] = await tx
@@ -108,6 +122,7 @@ export async function placeChannelOrder(
           deliveryFeeKobo: feeKobo,
           deliveryAddressId:
             fulfillment === "delivery" ? (args.delivery?.addressId ?? null) : null,
+          etaMinutes,
         })
         .$returningId();
       const orderNo = `ORD-${String(row.id).padStart(6, "0")}`;
@@ -141,12 +156,18 @@ export async function placeChannelOrder(
       subtotalKobo,
       feeKobo,
       totalKobo,
+      etaMinutes,
       pricedLines,
     };
   } catch (err) {
     if (isDuplicateKey(err)) {
       const [existing] = await db
-        .select({ id: orders.id, orderNo: orders.orderNo, totalKobo: orders.totalKobo })
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          totalKobo: orders.totalKobo,
+          etaMinutes: orders.etaMinutes,
+        })
         .from(orders)
         .where(and(eq(orders.source, args.source), eq(orders.externalId, args.idempotencyKey)))
         .limit(1);
@@ -159,6 +180,7 @@ export async function placeChannelOrder(
           subtotalKobo: existing.totalKobo - feeKobo,
           feeKobo,
           totalKobo: existing.totalKobo,
+          etaMinutes: existing.etaMinutes,
           pricedLines,
         };
       }

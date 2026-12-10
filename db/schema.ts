@@ -700,6 +700,25 @@ export const orders = mysqlTable(
     riderId: bigint("rider_id", { mode: "number", unsigned: true }).references(
       () => users.id,
     ),
+    /**
+     * Rider dispatch handshake (v57): an assigned rider only counts once they
+     * ACCEPT — "offered" waits for their tap, "declined" sends the order back
+     * to the pool. Pickup/partner orders stay "none".
+     */
+    riderOfferStatus: mysqlEnum("rider_offer_status", [
+      "none",
+      "offered",
+      "accepted",
+      "declined",
+    ])
+      .notNull()
+      .default("none"),
+    /** Rider's live GPS fix while delivering — the tracking page map polls this. */
+    riderLat: double("rider_lat"),
+    riderLng: double("rider_lng"),
+    riderLocAt: timestamp("rider_loc_at"),
+    /** Point estimate (prep + zone travel) snapshotted at order time (v57). */
+    etaMinutes: int("eta_minutes"),
     /** Claimed by the first board screen that printed the kitchen ticket. */
     kitchenPrintedAt: timestamp("kitchen_printed_at"),
   },
@@ -735,7 +754,49 @@ export const ordersRelations = relations(orders, ({ one, many }) => ({
     references: [partnerConnections.id],
   }),
   items: many(orderItems),
+  riderRequests: many(riderRequests),
 }));
+
+// ---------------------------------------------------------------------------
+// Rider dispatch requests (v57) — a rider taps "Take this order" on a ready
+// delivery; staff approves one (the rest auto-decline) or assigns directly.
+// The rider then accepts the offer before the food leaves the kitchen.
+// ---------------------------------------------------------------------------
+export const riderRequests = mysqlTable(
+  "rider_requests",
+  {
+    id: serial("id").primaryKey(),
+    orderId: bigint("order_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => orders.id),
+    riderId: bigint("rider_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => users.id),
+    status: mysqlEnum("status", ["pending", "approved", "declined", "withdrawn"])
+      .notNull()
+      .default("pending"),
+    decidedById: bigint("decided_by_id", { mode: "number", unsigned: true }).references(
+      () => users.id,
+    ),
+    decidedAt: timestamp("decided_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("rr_order_status_idx").on(table.orderId, table.status),
+    index("rr_rider_idx").on(table.riderId, table.status),
+  ],
+);
+
+export const riderRequestsRelations = relations(riderRequests, ({ one }) => ({
+  order: one(orders, { fields: [riderRequests.orderId], references: [orders.id] }),
+  rider: one(users, { fields: [riderRequests.riderId], references: [users.id] }),
+  decidedBy: one(users, {
+    fields: [riderRequests.decidedById],
+    references: [users.id],
+  }),
+}));
+
+export type RiderRequest = typeof riderRequests.$inferSelect;
 
 export const orderItemsRelations = relations(orderItems, ({ one }) => ({
   order: one(orders, { fields: [orderItems.orderId], references: [orders.id] }),
@@ -803,6 +864,46 @@ export const drawerCounts = mysqlTable("drawer_counts", {
 export const expensesRelations = relations(expenses, ({ one }) => ({
   staff: one(users, { fields: [expenses.staffId], references: [users.id] }),
 }));
+
+// ---------------------------------------------------------------------------
+// Rider payouts (v57) — riders earn a per-delivery commission; managers record
+// payouts here, each one backed by a wages expense so it hits the ledger and
+// the money reports like any other spend.
+// ---------------------------------------------------------------------------
+export const riderPayouts = mysqlTable(
+  "rider_payouts",
+  {
+    id: serial("id").primaryKey(),
+    riderId: bigint("rider_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => users.id),
+    amountKobo: int("amount_kobo").notNull(),
+    /** Linked expense that moves the money out of an account. */
+    expenseId: bigint("expense_id", { mode: "number", unsigned: true }).references(
+      () => expenses.id,
+    ),
+    note: varchar("note", { length: 255 }),
+    createdById: bigint("created_by_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => users.id),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("rp_rider_idx").on(table.riderId, table.createdAt)],
+);
+
+export const riderPayoutsRelations = relations(riderPayouts, ({ one }) => ({
+  rider: one(users, { fields: [riderPayouts.riderId], references: [users.id] }),
+  expense: one(expenses, {
+    fields: [riderPayouts.expenseId],
+    references: [expenses.id],
+  }),
+  createdBy: one(users, {
+    fields: [riderPayouts.createdById],
+    references: [users.id],
+  }),
+}));
+
+export type RiderPayout = typeof riderPayouts.$inferSelect;
 export const drawerCountsRelations = relations(drawerCounts, ({ one }) => ({
   countedBy: one(users, { fields: [drawerCounts.countedById], references: [users.id] }),
 }));

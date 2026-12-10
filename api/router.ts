@@ -15,6 +15,7 @@ import { ordersRouter } from "./routers/orders";
 import { partnersRouter } from "./routers/partners";
 import { permissionsRouter } from "./routers/permissions";
 import { reportsRouter } from "./routers/reports";
+import { ridersRouter } from "./routers/riders";
 import { salesRouter } from "./routers/sales";
 import { settlementsRouter } from "./routers/settlements";
 import { staffRouter } from "./routers/staff";
@@ -29,6 +30,7 @@ export const appRouter = createRouter({
   staff: staffRouter,
   menu: menuRouter,
   orders: ordersRouter,
+  riders: ridersRouter,
   notifications: notificationsRouter,
   partners: partnersRouter,
   permissions: permissionsRouter,

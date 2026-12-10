@@ -4,7 +4,7 @@ import { and, asc, desc, eq, inArray, notInArray, isNull, sql } from "drizzle-or
 import { createRouter } from "../middleware";
 import { permProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
-import { orderItems, orders, sales, users } from "@db/schema";
+import { orderItems, orders, riderRequests, sales, users } from "@db/schema";
 import {
   ACTIVE_ORDER_STATUSES,
   ORDER_STATUSES,
@@ -150,9 +150,11 @@ export const ordersRouter = createRouter({
           deliveryFeeKobo: orders.deliveryFeeKobo,
           deliveryAddressId: orders.deliveryAddressId,
           riderId: orders.riderId,
+          riderOfferStatus: orders.riderOfferStatus,
           riderName: sql<string | null>`(
             SELECT ru.name FROM users ru WHERE ru.id = ${orders.riderId} LIMIT 1
           )`.as("rider_name"),
+          etaMinutes: orders.etaMinutes,
           kitchenPrintedAt: orders.kitchenPrintedAt,
           /** Live invoice state for partner orders (scalar subqueries keep
            *  one row per order even after cancel + re-invoice). */
@@ -186,6 +188,25 @@ export const ordersRouter = createRouter({
             .from(orderItems)
             .where(inArray(orderItems.orderId, ids))
         : [];
+      // Pending rider take-requests so staff can approve from the board (v57).
+      const pendingReqs = ids.length
+        ? await db
+            .select({
+              id: riderRequests.id,
+              orderId: riderRequests.orderId,
+              riderId: riderRequests.riderId,
+              riderName: sql<string | null>`(
+                SELECT u.name FROM users u WHERE u.id = ${riderRequests.riderId} LIMIT 1
+              )`.as("req_rider_name"),
+            })
+            .from(riderRequests)
+            .where(
+              and(
+                inArray(riderRequests.orderId, ids),
+                eq(riderRequests.status, "pending"),
+              ),
+            )
+        : [];
 
       return rows.map((r) => ({
         ...r,
@@ -200,6 +221,13 @@ export const ordersRouter = createRouter({
             : null,
         settlementInvoiceNo:
           r.source === "glovo" || r.source === "chowdeck" ? r.liveInvoiceNo : null,
+        pendingRequests: pendingReqs
+          .filter((q) => q.orderId === r.id)
+          .map((q) => ({
+            requestId: q.id,
+            riderId: q.riderId,
+            riderName: q.riderName ?? "Rider",
+          })),
         createdAt: r.createdAt.toISOString(),
         updatedAt: r.updatedAt.toISOString(),
         cancelledAt: r.cancelledAt ? r.cancelledAt.toISOString() : null,
@@ -247,6 +275,8 @@ export const ordersRouter = createRouter({
           status: orders.status,
           source: orders.source,
           fulfillment: orders.fulfillment,
+          riderId: orders.riderId,
+          riderOfferStatus: orders.riderOfferStatus,
         })
         .from(orders)
         .where(eq(orders.id, input.orderId))
@@ -256,7 +286,7 @@ export const ordersRouter = createRouter({
       }
       const ownDelivery =
         ord.fulfillment === "delivery" &&
-        (ord.source === "web" || ord.source === "whatsapp");
+        (ord.source === "web" || ord.source === "whatsapp" || ord.source === "instagram");
       const partnerDelivery = ord.source === "glovo" || ord.source === "chowdeck";
       if (input.to === "served" && ord.fulfillment === "delivery" && !partnerDelivery) {
         throw new TRPCError({
@@ -269,6 +299,19 @@ export const ordersRouter = createRouter({
           code: "BAD_REQUEST",
           message: "Rider steps only apply to own web/WhatsApp delivery orders",
         });
+      }
+      // Dispatch handshake (v57): the food only leaves with a rider who has
+      // ACCEPTED the assignment — offered/declined/empty all block the hand-off.
+      if (input.to === "delivering" && ownDelivery) {
+        if (ord.riderId === null || ord.riderOfferStatus !== "accepted") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              ord.riderId === null
+                ? "Assign a rider first — the rider must accept the delivery before it goes out"
+                : "The rider hasn't accepted this delivery yet — they must tap Accept first",
+          });
+        }
       }
       // Serving a ticket the customer ALREADY paid closes it out — the meal
       // is done and the money is in. An unpaid served order on our own
@@ -338,7 +381,8 @@ export const ordersRouter = createRouter({
 
   /**
    * Assign (or clear) the rider on an own-delivery order — dispatch power is
-   * orders:manage; riders themselves use riderAdvance below.
+   * orders:manage. An assignment is an OFFER (v57): the rider must tap Accept
+   * on their board before the food can go out. Clearing resets the handshake.
    */
   assignRider: permProcedure("orders", "manage")
     .input(
@@ -365,7 +409,7 @@ export const ordersRouter = createRouter({
       }
       if (
         ord.fulfillment !== "delivery" ||
-        (ord.source !== "web" && ord.source !== "whatsapp")
+        (ord.source !== "web" && ord.source !== "whatsapp" && ord.source !== "instagram")
       ) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -395,7 +439,11 @@ export const ordersRouter = createRouter({
       }
       await db
         .update(orders)
-        .set({ riderId: input.riderId, updatedAt: new Date() })
+        .set({
+          riderId: input.riderId,
+          riderOfferStatus: input.riderId === null ? "none" : "offered",
+          updatedAt: new Date(),
+        })
         .where(eq(orders.id, input.orderId));
       void logEvent(db, {
         actor: ctx.staff,
@@ -403,10 +451,16 @@ export const ordersRouter = createRouter({
         entityType: "order",
         entityId: input.orderId,
         detail: input.riderId
-          ? `${ord.orderNo} assigned to rider ${riderName}`
+          ? `${ord.orderNo} offered to rider ${riderName} — waiting for them to accept`
           : `${ord.orderNo} rider unassigned`,
       });
-      return { ok: true as const, orderId: input.orderId, riderId: input.riderId, riderName };
+      return {
+        ok: true as const,
+        orderId: input.orderId,
+        riderId: input.riderId,
+        riderName,
+        offerStatus: input.riderId === null ? ("none" as const) : ("offered" as const),
+      };
     }),
 
   /**
@@ -437,6 +491,7 @@ export const ordersRouter = createRouter({
           source: orders.source,
           fulfillment: orders.fulfillment,
           riderId: orders.riderId,
+          riderOfferStatus: orders.riderOfferStatus,
         })
         .from(orders)
         .where(eq(orders.id, input.orderId))
@@ -452,11 +507,19 @@ export const ordersRouter = createRouter({
       }
       if (
         ord.fulfillment !== "delivery" ||
-        (ord.source !== "web" && ord.source !== "whatsapp")
+        (ord.source !== "web" && ord.source !== "whatsapp" && ord.source !== "instagram")
       ) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Rider steps only apply to own delivery orders",
+        });
+      }
+      // The rider must have ACCEPTED the assignment before the food moves —
+      // an offer they haven't answered yet can't start (v57 handshake).
+      if (ord.riderOfferStatus !== "accepted") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Accept the delivery first — tap Accept on the assignment",
         });
       }
       const from = input.to === "delivering" ? "ready" : "delivering";
@@ -485,6 +548,388 @@ export const ordersRouter = createRouter({
         void notifyInstagramOrderStatus(db, { orderId: input.orderId, event: realStatus });
       }
       return { ok: true as const, orderId: input.orderId, status: realStatus };
+    }),
+
+  /**
+   * The rider's "open pool" (v57): ready own-delivery orders with no rider
+   * yet — riders see these and tap "Take this order" to send a REQUEST to
+   * dispatch. They can never self-assign; staff approves from the board.
+   */
+  availableDeliveries: permProcedure("orders", "view").query(async ({ ctx }) => {
+    if (ctx.staff.role !== "rider") return [];
+    const db = getDb();
+    const rows = await db
+      .select({
+        id: orders.id,
+        orderNo: orders.orderNo,
+        status: orders.status,
+        customerName: orders.customerName,
+        deliveryAddress: orders.deliveryAddress,
+        deliveryZone: orders.deliveryZone,
+        deliveryFeeKobo: orders.deliveryFeeKobo,
+        etaMinutes: orders.etaMinutes,
+        createdAt: orders.createdAt,
+        myRequest: sql<string | null>`(
+          SELECT rr.status FROM rider_requests rr
+          WHERE rr.order_id = ${orders.id} AND rr.rider_id = ${ctx.staff.sub}
+            AND rr.status = 'pending' LIMIT 1
+        )`.as("my_request"),
+      })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.status, "ready"),
+          eq(orders.fulfillment, "delivery"),
+          inArray(orders.source, ["web", "whatsapp", "instagram"]),
+          isNull(orders.riderId),
+        ),
+      )
+      .orderBy(asc(orders.createdAt))
+      .limit(50);
+    return rows.map((r) => ({
+      ...r,
+      requested: r.myRequest === "pending",
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }),
+
+  /** Rider → dispatch: "I'd like to take this order" — a request, NOT an assignment. */
+  requestDelivery: permProcedure("orders", "view")
+    .input(z.object({ orderId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.staff.role !== "rider") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Only rider accounts can request deliveries",
+        });
+      }
+      const db = getDb();
+      const [ord] = await db
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          status: orders.status,
+          source: orders.source,
+          fulfillment: orders.fulfillment,
+          riderId: orders.riderId,
+        })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      if (!ord) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      }
+      if (
+        ord.fulfillment !== "delivery" ||
+        (ord.source !== "web" && ord.source !== "whatsapp" && ord.source !== "instagram")
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Requests only apply to own delivery orders",
+        });
+      }
+      if (ord.status !== "ready") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Order ${ord.orderNo} is ${ord.status} — it must be ready before you can take it`,
+        });
+      }
+      if (ord.riderId !== null) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That order is already assigned — refresh your list",
+        });
+      }
+      const [existing] = await db
+        .select({ id: riderRequests.id })
+        .from(riderRequests)
+        .where(
+          and(
+            eq(riderRequests.orderId, input.orderId),
+            eq(riderRequests.riderId, ctx.staff.sub),
+            eq(riderRequests.status, "pending"),
+          ),
+        )
+        .limit(1);
+      if (existing) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "You already requested this delivery — wait for dispatch to approve",
+        });
+      }
+      await db.insert(riderRequests).values({
+        orderId: input.orderId,
+        riderId: ctx.staff.sub,
+      });
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "orders.rider_request",
+        entityType: "order",
+        entityId: input.orderId,
+        detail: `${ctx.staff.name} requested to take ${ord.orderNo}`,
+      });
+      return { ok: true as const, orderId: input.orderId };
+    }),
+
+  /** Dispatch inbox (v57): pending rider requests, newest first. */
+  deliveryRequests: permProcedure("orders", "manage").query(async () => {
+    const db = getDb();
+    const rows = await db
+      .select({
+        id: riderRequests.id,
+        orderId: riderRequests.orderId,
+        riderId: riderRequests.riderId,
+        riderName: sql<string | null>`(
+          SELECT u.name FROM users u WHERE u.id = ${riderRequests.riderId} LIMIT 1
+        )`.as("req_rider_name"),
+        orderNo: orders.orderNo,
+        deliveryZone: orders.deliveryZone,
+        createdAt: riderRequests.createdAt,
+      })
+      .from(riderRequests)
+      .innerJoin(orders, eq(orders.id, riderRequests.orderId))
+      .where(eq(riderRequests.status, "pending"))
+      .orderBy(desc(riderRequests.createdAt))
+      .limit(100);
+    return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+  }),
+
+  /**
+   * Dispatch approves a rider's request (or one clicked from the board): the
+   * order is OFFERED to that rider and every other pending request on it
+   * auto-declines. The rider still has to Accept on their board.
+   */
+  approveRequest: permProcedure("orders", "manage")
+    .input(z.object({ requestId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const [req] = await db
+        .select()
+        .from(riderRequests)
+        .where(eq(riderRequests.id, input.requestId))
+        .limit(1);
+      if (!req) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+      }
+      if (req.status !== "pending") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That request was already decided — refresh the board",
+        });
+      }
+      const [ord] = await db
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          status: orders.status,
+          riderId: orders.riderId,
+        })
+        .from(orders)
+        .where(eq(orders.id, req.orderId))
+        .limit(1);
+      if (!ord) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      }
+      if (ord.riderId !== null) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `${ord.orderNo} already has a rider — clear the assignment first`,
+        });
+      }
+      const [rider] = await db
+        .select({ id: users.id, name: users.name, role: users.role, active: users.active })
+        .from(users)
+        .where(eq(users.id, req.riderId))
+        .limit(1);
+      if (!rider || rider.role !== "rider" || !rider.active) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That rider account is no longer active",
+        });
+      }
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        // Conditional assign — another screen approving the same order loses.
+        const [result] = await tx
+          .update(orders)
+          .set({ riderId: req.riderId, riderOfferStatus: "offered", updatedAt: now })
+          .where(and(eq(orders.id, req.orderId), isNull(orders.riderId)));
+        if (result.affectedRows === 0) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Another rider was assigned while you were approving — refresh",
+          });
+        }
+        await tx
+          .update(riderRequests)
+          .set({ status: "approved", decidedAt: now, decidedById: ctx.staff.sub })
+          .where(eq(riderRequests.id, req.id));
+        // Everyone else who asked politely loses this round.
+        await tx
+          .update(riderRequests)
+          .set({ status: "declined", decidedAt: now, decidedById: ctx.staff.sub })
+          .where(
+            and(
+              eq(riderRequests.orderId, req.orderId),
+              eq(riderRequests.status, "pending"),
+            ),
+          );
+      });
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "orders.rider_request",
+        entityType: "order",
+        entityId: req.orderId,
+        detail: `${ord.orderNo} offered to ${rider.name} (their request approved)`,
+      });
+      return {
+        ok: true as const,
+        orderId: req.orderId,
+        riderId: req.riderId,
+        riderName: rider.name,
+      };
+    }),
+
+  /** Dispatch declines a single rider request without approving anyone. */
+  declineRequest: permProcedure("orders", "manage")
+    .input(z.object({ requestId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const [result] = await db
+        .update(riderRequests)
+        .set({ status: "declined", decidedAt: new Date(), decidedById: ctx.staff.sub })
+        .where(
+          and(eq(riderRequests.id, input.requestId), eq(riderRequests.status, "pending")),
+        );
+      if (result.affectedRows === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That request was already decided — refresh the board",
+        });
+      }
+      return { ok: true as const, requestId: input.requestId };
+    }),
+
+  /**
+   * The rider answers their assignment offer (v57): Accept locks them in and
+   * unlocks the delivery buttons; Decline releases the order back to the
+   * dispatch pool so another rider can take it.
+   */
+  respondToOffer: permProcedure("orders", "view")
+    .input(
+      z.object({
+        orderId: z.number().int().positive(),
+        accept: z.boolean(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.staff.role !== "rider") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Only rider accounts answer delivery offers",
+        });
+      }
+      const db = getDb();
+      const [ord] = await db
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          status: orders.status,
+          riderId: orders.riderId,
+          riderOfferStatus: orders.riderOfferStatus,
+        })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      if (!ord || ord.riderId !== ctx.staff.sub || ord.riderOfferStatus !== "offered") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That offer is no longer yours — refresh your list",
+        });
+      }
+      if (ord.status !== "ready") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `${ord.orderNo} is ${ord.status} — the offer has expired`,
+        });
+      }
+      if (input.accept) {
+        await db
+          .update(orders)
+          .set({ riderOfferStatus: "accepted", updatedAt: new Date() })
+          .where(
+            and(
+              eq(orders.id, input.orderId),
+              eq(orders.riderOfferStatus, "offered"),
+            ),
+          );
+      } else {
+        await db
+          .update(orders)
+          .set({ riderId: null, riderOfferStatus: "none", updatedAt: new Date() })
+          .where(
+            and(
+              eq(orders.id, input.orderId),
+              eq(orders.riderOfferStatus, "offered"),
+            ),
+          );
+      }
+      void logEvent(db, {
+        actor: ctx.staff,
+        action: "orders.rider_offer",
+        entityType: "order",
+        entityId: input.orderId,
+        detail: input.accept
+          ? `${ctx.staff.name} accepted ${ord.orderNo}`
+          : `${ctx.staff.name} declined ${ord.orderNo} — back to the pool`,
+      });
+      return { ok: true as const, orderId: input.orderId, accepted: input.accept };
+    }),
+
+  /**
+   * Live GPS share (v57): the rider's device posts its position while the
+   * delivery is on the road; the customer tracking map polls it. Only the
+   * assigned rider, only for their accepted delivery, coordinates are
+   * rounded to ~10 m so the record stays a delivery trail, not a tracker.
+   */
+  updateLocation: permProcedure("orders", "view")
+    .input(
+      z.object({
+        orderId: z.number().int().positive(),
+        lat: z.number().min(-90).max(90),
+        lng: z.number().min(-180).max(180),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.staff.role !== "rider") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Only rider accounts share delivery location",
+        });
+      }
+      const db = getDb();
+      const [result] = await db
+        .update(orders)
+        .set({
+          riderLat: Math.round(input.lat * 10000) / 10000,
+          riderLng: Math.round(input.lng * 10000) / 10000,
+          riderLocAt: new Date(),
+        })
+        .where(
+          and(
+            eq(orders.id, input.orderId),
+            eq(orders.riderId, ctx.staff.sub),
+            eq(orders.riderOfferStatus, "accepted"),
+            inArray(orders.status, ["ready", "delivering"]),
+          ),
+        );
+      if (result.affectedRows === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Location only updates on your active accepted deliveries",
+        });
+      }
+      return { ok: true as const };
     }),
 
   /**

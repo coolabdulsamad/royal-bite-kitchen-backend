@@ -90,3 +90,71 @@ export const NEXT_ORDER_STATUS: Partial<
 /** Elapsed-time colour thresholds (minutes) on the orders board. */
 export const ORDER_ELAPSED_WARN_MIN = 10;
 export const ORDER_ELAPSED_LATE_MIN = 20;
+
+// ---------------------------------------------------------------------------
+// Rider dispatch (v57) — a ready own-delivery order is offered, never grabbed:
+//
+//   pool (riderId null, offer none) → rider sends a REQUEST → staff approves
+//   (or staff assigns directly) → order is OFFERED to one rider → the rider
+//   ACCEPTS → rider runs it ready → delivering → delivered.
+//
+// A rider can never self-assign or start a delivery — dispatch power stays
+// with the sales/ordering roles; the rider's accept makes the assignment
+// final (declining puts the order back in the pool for another rider).
+// ---------------------------------------------------------------------------
+export const RIDER_OFFER_STATUSES = ["none", "offered", "accepted", "declined"] as const;
+export type RiderOfferStatus = (typeof RIDER_OFFER_STATUSES)[number];
+
+export const RIDER_OFFER_LABEL: Record<RiderOfferStatus, string> = {
+  none: "Not offered",
+  offered: "Waiting for rider to accept",
+  accepted: "Rider accepted",
+  declined: "Rider declined",
+};
+
+/** A rider's pending take-request on a ready order (staff sees these). */
+export const RIDER_REQUEST_STATUSES = [
+  "pending",
+  "approved",
+  "declined",
+  "withdrawn",
+] as const;
+export type RiderRequestStatus = (typeof RIDER_REQUEST_STATUSES)[number];
+
+// ---------------------------------------------------------------------------
+// Delivery ETA (v57) — one number stored at order time (kitchen prep + zone
+// travel) and shown to customers as a friendly range, on the web tracking
+// page and in the WhatsApp/Instagram bots.
+// ---------------------------------------------------------------------------
+
+/** Turn a point estimate into the range customers see: a little early … a little late. */
+export function etaRangeMinutes(
+  etaMinutes: number,
+): { min: number; max: number } {
+  const eta = Math.max(5, Math.round(etaMinutes));
+  return { min: Math.max(5, eta - 5), max: eta + 15 };
+}
+
+/** "30–40 min" — compact range for messages and the tracking page. */
+export function formatEtaRange(etaMinutes: number): string {
+  const r = etaRangeMinutes(etaMinutes);
+  return `${r.min}–${r.max} min`;
+}
+
+/**
+ * Minutes still to go at a moment in time, given when the order was placed
+ * and its stored estimate — never negative, never beyond the estimate.
+ */
+export function etaRemainingMinutes(
+  etaMinutes: number,
+  placedAtIso: string,
+  nowMs: number,
+): number {
+  const elapsed = Math.max(0, Math.floor((nowMs - new Date(placedAtIso).getTime()) / 60000));
+  return Math.max(0, Math.round(etaMinutes) - elapsed);
+}
+
+/** Typical rider travel time once the order is on the road (ETA minus prep). */
+export function riderLegMinutes(etaMinutes: number, prepNoticeMinutes: number): number {
+  return Math.max(5, Math.round(etaMinutes) - Math.max(0, prepNoticeMinutes));
+}

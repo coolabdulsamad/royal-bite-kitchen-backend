@@ -16,6 +16,7 @@ import {
   orders,
   paymentIntents,
   settings,
+  users,
   type Customer,
 } from "@db/schema";
 import {
@@ -201,7 +202,7 @@ export const webshopRouter = createRouter({
         defaultFeeKobo: ordering.deliveryFeeKobo,
         zones: ordering.zones
           .filter((z) => z.active)
-          .map((z) => ({ id: z.id, name: z.name, feeKobo: z.feeKobo })),
+          .map((z) => ({ id: z.id, name: z.name, feeKobo: z.feeKobo, etaMinutes: z.etaMinutes })),
       },
       // Only the PUBLIC key is ever exposed — the secret never leaves the API.
       payments: {
@@ -312,6 +313,7 @@ export const webshopRouter = createRouter({
         zoneId: number | null;
         zoneName: string;
         feeKobo: number;
+        etaMinutes: number;
         addressId?: number | null;
       } | null = null;
       if (input.fulfillment === "delivery") {
@@ -419,6 +421,7 @@ export const webshopRouter = createRouter({
         minOrderKobo: ordering.minOrderKobo,
         fulfillment: input.fulfillment,
         delivery: delivery ?? undefined,
+        prepNoticeMinutes: ordering.prepNoticeMinutes,
       });
       return {
         ok: true as const,
@@ -429,6 +432,8 @@ export const webshopRouter = createRouter({
         feeKobo: placed.feeKobo,
         totalKobo: placed.totalKobo,
         prepNoticeMinutes: ordering.prepNoticeMinutes,
+        /** ETA point estimate (prep + travel) — the confirmation shows a range. */
+        etaMinutes: placed.etaMinutes,
         paymentMethod: input.paymentMethod,
         /** Echoed so the confirmation screen can show where to send the money. */
         transfer:
@@ -499,6 +504,32 @@ export const webshopRouter = createRouter({
       const business = toBusinessSettings(rows);
       const ordering = toOrderingSettings(rows);
 
+      // Live rider tracking (v57) — only while the delivery is on the road,
+      // and only when the rider's device has shared a fix recently.
+      const riderLive =
+        order.status === "delivering" && order.riderLat !== null && order.riderLng !== null;
+      let riderName: string | null = null;
+      if (order.riderId !== null) {
+        const [rider] = await db
+          .select({ name: users.name })
+          .from(users)
+          .where(eq(users.id, order.riderId))
+          .limit(1);
+        riderName = rider?.name ?? null;
+      }
+      // The customer's own pin (from their saved address) anchors the map.
+      let destination: { lat: number; lng: number } | null = null;
+      if (order.deliveryAddressId !== null) {
+        const [addr] = await db
+          .select({ lat: customerAddresses.lat, lng: customerAddresses.lng })
+          .from(customerAddresses)
+          .where(eq(customerAddresses.id, order.deliveryAddressId))
+          .limit(1);
+        if (addr && addr.lat !== null && addr.lng !== null) {
+          destination = { lat: addr.lat, lng: addr.lng };
+        }
+      }
+
       return {
         orderNo: order.orderNo,
         status: order.status,
@@ -513,6 +544,20 @@ export const webshopRouter = createRouter({
         deliveryZone: order.deliveryZone,
         deliveryFeeKobo: order.deliveryFeeKobo,
         prepNoticeMinutes: ordering.prepNoticeMinutes,
+        /** ETA point estimate snapshotted at order time (v57) — the page
+         *  turns it into the "30–40 min" range and a live countdown. */
+        etaMinutes: order.etaMinutes,
+        /** Rider identity + live GPS while delivering (v57). */
+        riderName,
+        rider:
+          riderLive
+            ? {
+                lat: order.riderLat!,
+                lng: order.riderLng!,
+                at: order.riderLocAt ? order.riderLocAt.toISOString() : null,
+              }
+            : null,
+        destination,
         businessName: business.businessName,
         businessPhone: business.businessPhone,
         cancelReason: order.status === "cancelled" ? order.cancelReason : null,
@@ -1570,6 +1615,7 @@ export const webshopRouter = createRouter({
         zoneId: number | null;
         zoneName: string;
         feeKobo: number;
+        etaMinutes: number;
         addressId?: number | null;
       } | null = null;
       if (input.fulfillment === "delivery") {
@@ -1599,10 +1645,15 @@ export const webshopRouter = createRouter({
             zoneId: delivery.zoneId,
             zoneName: delivery.zoneName,
             feeKobo: delivery.feeKobo,
+            etaMinutes: delivery.etaMinutes,
           }
         : null;
+      /** Full ETA frozen with the quote (v57): prep notice + zone travel. */
+      const totalEtaMinutes = delivery
+        ? ordering.prepNoticeMinutes + delivery.etaMinutes
+        : ordering.prepNoticeMinutes;
       let deliveryJson = delivery
-        ? JSON.stringify({ fulfillment: "delivery", ...delivery })
+        ? JSON.stringify({ fulfillment: "delivery", totalEtaMinutes, ...delivery })
         : null;
 
       const [existing] = await db
@@ -1641,6 +1692,7 @@ export const webshopRouter = createRouter({
                 zoneId?: number | null;
                 zoneName?: string;
                 feeKobo?: number;
+                etaMinutes?: number;
               };
               return {
                 fulfillment: d.fulfillment ?? "pickup",
@@ -1648,6 +1700,7 @@ export const webshopRouter = createRouter({
                 zoneId: d.zoneId ?? null,
                 zoneName: d.zoneName ?? "",
                 feeKobo: d.feeKobo ?? 0,
+                etaMinutes: d.etaMinutes ?? null,
               };
             } catch {
               return null;
@@ -1776,7 +1829,7 @@ export const webshopRouter = createRouter({
             .$returningId();
           delivery.addressId = addr.id;
         }
-        deliveryJson = JSON.stringify({ fulfillment: "delivery", ...delivery });
+        deliveryJson = JSON.stringify({ fulfillment: "delivery", totalEtaMinutes, ...delivery });
       }
 
       // Fresh checkout: insert the intent, then derive its reference from

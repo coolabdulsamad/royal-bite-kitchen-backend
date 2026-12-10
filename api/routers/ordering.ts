@@ -13,6 +13,7 @@ import {
 } from "@db/schema";
 import {
   bankTransferIsReady,
+  DEFAULT_ZONE_ETA_MINUTES,
   googleAuthIsLive,
   instagramIsLive,
   maskSecret,
@@ -40,6 +41,8 @@ const updateInput = z.object({
   minOrderNaira: z.number().min(0).max(1_000_000),
   deliveryFeeNaira: z.number().min(0).max(100_000),
   prepNoticeMinutes: z.number().int().min(0).max(240),
+  /** Per-delivery rider pay (v57). */
+  riderCommissionNaira: z.number().min(0).max(100_000).optional(),
 });
 
 /**
@@ -71,6 +74,12 @@ export const orderingRouter = createRouter({
         ["ordering_delivery_fee_kobo", String(Math.round(input.deliveryFeeNaira * 100))],
         ["ordering_prep_notice_minutes", String(input.prepNoticeMinutes)],
       ];
+      if (input.riderCommissionNaira !== undefined) {
+        pairs.push([
+          "ordering_rider_commission_kobo",
+          String(Math.round(input.riderCommissionNaira * 100)),
+        ]);
+      }
       for (const [key, value] of pairs) {
         await db
           .insert(settings)
@@ -110,6 +119,8 @@ export const orderingRouter = createRouter({
               id: z.number().int().positive().optional(),
               name: z.string().trim().min(2).max(60),
               feeNaira: z.number().min(0).max(100_000),
+              /** Travel estimate from kitchen to this area (v57 ETA). */
+              etaMinutes: z.number().int().min(5).max(240).optional(),
               active: z.boolean(),
             }),
           )
@@ -136,7 +147,13 @@ export const orderingRouter = createRouter({
         let id = z.id;
         if (id === undefined || usedIds.has(id)) id = nextId++;
         usedIds.add(id);
-        return { id, name: z.name, feeKobo: Math.round(z.feeNaira * 100), active: z.active };
+        return {
+          id,
+          name: z.name,
+          feeKobo: Math.round(z.feeNaira * 100),
+          etaMinutes: z.etaMinutes ?? DEFAULT_ZONE_ETA_MINUTES,
+          active: z.active,
+        };
       });
       const value = JSON.stringify(zones);
       await db

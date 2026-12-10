@@ -20,6 +20,8 @@ export const SETTING_KEYS = [
   "ordering_delivery_fee_kobo",
   "ordering_delivery_zones",
   "ordering_prep_notice_minutes",
+  // ------------------------------------------------- rider payouts (v57)
+  "ordering_rider_commission_kobo",
   // ------------------------------------------------- customer accounts (v42)
   "sms_provider",
   "sms_termii_api_key",
@@ -130,6 +132,7 @@ export const SETTING_LABEL: Record<SettingKey, string> = {
   ordering_delivery_fee_kobo: "Delivery fee",
   ordering_delivery_zones: "Delivery zones",
   ordering_prep_notice_minutes: "Preparation notice",
+  ordering_rider_commission_kobo: "Rider pay per delivery",
   sms_provider: "SMS provider",
   sms_termii_api_key: "Termii API key",
   sms_sender_id: "SMS sender ID",
@@ -172,6 +175,8 @@ export interface OrderingSettings {
   zones: DeliveryZone[];
   /** How far ahead of pickup the kitchen wants orders, in minutes. */
   prepNoticeMinutes: number;
+  /** What a rider earns per completed delivery, in kobo (v57). */
+  riderCommissionKobo: number;
 }
 
 /** A named delivery zone — fee matched by area name at checkout (Phase 6). */
@@ -179,8 +184,16 @@ export interface DeliveryZone {
   id: number;
   name: string;
   feeKobo: number;
+  /** Typical rider travel time to this zone, in minutes (v57 ETA display). */
+  etaMinutes: number;
   active: boolean;
 }
+
+/** Fallback travel estimate when the address matches no zone ("Other areas"). */
+export const DEFAULT_ZONE_ETA_MINUTES = 25;
+
+/** What a rider earns per completed delivery — payout bookkeeping (v57). */
+export const DEFAULT_RIDER_COMMISSION_KOBO = 50000;
 
 export const DEFAULT_ORDERING_SETTINGS: OrderingSettings = {
   enabled: false,
@@ -193,6 +206,7 @@ export const DEFAULT_ORDERING_SETTINGS: OrderingSettings = {
   deliveryFeeKobo: 0,
   zones: [],
   prepNoticeMinutes: 20,
+  riderCommissionKobo: DEFAULT_RIDER_COMMISSION_KOBO,
 };
 
 /** Parse + normalize the zones JSON — never trust stored shapes blindly. */
@@ -208,8 +222,10 @@ export function parseDeliveryZones(raw: string | null | undefined): DeliveryZone
       const id = Number(rec.id);
       const name = String(rec.name ?? "").trim().slice(0, 60);
       const feeKobo = Math.max(0, Math.round(Number(rec.feeKobo) || 0));
+      const etaRaw = Math.round(Number(rec.etaMinutes) || 0);
+      const etaMinutes = etaRaw > 0 ? Math.min(240, etaRaw) : DEFAULT_ZONE_ETA_MINUTES;
       if (!Number.isInteger(id) || id <= 0 || name.length < 2) continue;
-      zones.push({ id, name, feeKobo, active: rec.active !== false });
+      zones.push({ id, name, feeKobo, etaMinutes, active: rec.active !== false });
     }
     return zones;
   } catch {
@@ -239,30 +255,46 @@ export function toOrderingSettings(
     deliveryFeeKobo: kobo("ordering_delivery_fee_kobo", 0),
     zones: parseDeliveryZones(map.get("ordering_delivery_zones")),
     prepNoticeMinutes: Math.min(240, kobo("ordering_prep_notice_minutes", 20)),
+    riderCommissionKobo: kobo(
+      "ordering_rider_commission_kobo",
+      DEFAULT_RIDER_COMMISSION_KOBO,
+    ),
   };
 }
 
 /**
- * Resolve a delivery fee server-side (web checkout AND WhatsApp bot both use
- * this): a picked zone wins; zoneId null = "Other areas" at the default fee.
- * Returns null when delivery is off or the zone id is unknown/inactive —
- * callers turn that into a validation error, never a silent fee of 0.
+ * Resolve a delivery fee + travel estimate server-side (web checkout AND the
+ * bots use this): a picked zone wins; zoneId null = "Other areas" at the
+ * default fee and default travel estimate. Returns null when delivery is off
+ * or the zone id is unknown/inactive — callers turn that into a validation
+ * error, never a silent fee of 0.
  */
 export function resolveDeliveryFee(
   ordering: OrderingSettings,
   zoneId: number | null,
-): { zoneId: number | null; zoneName: string; feeKobo: number } | null {
+): {
+  zoneId: number | null;
+  zoneName: string;
+  feeKobo: number;
+  etaMinutes: number;
+} | null {
   if (!ordering.deliveryEnabled) return null;
   if (zoneId === null) {
     return {
       zoneId: null,
       zoneName: "Other areas",
       feeKobo: ordering.deliveryFeeKobo,
+      etaMinutes: DEFAULT_ZONE_ETA_MINUTES,
     };
   }
   const zone = ordering.zones.find((z) => z.id === zoneId && z.active);
   if (!zone) return null;
-  return { zoneId: zone.id, zoneName: zone.name, feeKobo: zone.feeKobo };
+  return {
+    zoneId: zone.id,
+    zoneName: zone.name,
+    feeKobo: zone.feeKobo,
+    etaMinutes: zone.etaMinutes,
+  };
 }
 
 /** SMS delivery configuration for customer OTP codes (v42). */

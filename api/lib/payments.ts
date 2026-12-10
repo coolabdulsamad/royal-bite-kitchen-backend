@@ -18,9 +18,11 @@ import {
   saleItems,
   salePayments,
   sales,
+  settings,
   users,
   type PaymentIntent,
 } from "@db/schema";
+import { DEFAULT_ZONE_ETA_MINUTES, toOrderingSettings } from "@contracts/settings";
 import type { getDb } from "../queries/connection";
 import { postToLedger } from "../ledger";
 import type { PricedLine } from "../pricing";
@@ -106,6 +108,10 @@ export async function settlePaymentIntent(
         zoneId?: number | null;
         zoneName?: string;
         feeKobo?: number;
+        /** Travel estimate carried from the checkout quote (v57). */
+        etaMinutes?: number;
+        /** Full ETA frozen at checkout (prep + travel) (v57). */
+        totalEtaMinutes?: number;
         addressId?: number | null;
       };
       if (d.fulfillment !== "delivery" || !d.address) return null;
@@ -114,6 +120,11 @@ export async function settlePaymentIntent(
         zoneId: d.zoneId ?? null,
         zoneName: d.zoneName ?? "Other areas",
         feeKobo: Math.max(0, Math.round(d.feeKobo ?? 0)),
+        etaMinutes: Math.max(5, Math.round(d.etaMinutes ?? DEFAULT_ZONE_ETA_MINUTES)),
+        totalEtaMinutes:
+          d.totalEtaMinutes !== undefined
+            ? Math.max(5, Math.round(d.totalEtaMinutes))
+            : null,
         addressId: d.addressId ?? null,
       };
     } catch {
@@ -122,6 +133,16 @@ export async function settlePaymentIntent(
   })();
   const feeKobo = delivery?.feeKobo ?? 0;
   const subtotalKobo = intent.amountKobo - feeKobo;
+  // ETA on the order (v57): prefer the checkout-frozen full estimate; for
+  // old intents fall back to current prep notice + zone travel (delivery) or
+  // prep notice alone (pickup).
+  const [orderingRows] = await Promise.all([
+    db.select({ key: settings.key, value: settings.value }).from(settings),
+  ]);
+  const ordering = toOrderingSettings(orderingRows);
+  const etaMinutes = delivery
+    ? (delivery.totalEtaMinutes ?? ordering.prepNoticeMinutes + delivery.etaMinutes)
+    : ordering.prepNoticeMinutes;
 
   try {
     return await db.transaction(async (tx) => {
@@ -156,6 +177,7 @@ export async function settlePaymentIntent(
           deliveryZone: delivery?.zoneName ?? null,
           deliveryFeeKobo: feeKobo,
           deliveryAddressId: delivery?.addressId ?? null,
+          etaMinutes,
         })
         .$returningId();
       const orderNo = `ORD-${String(orderRow.id).padStart(6, "0")}`;
