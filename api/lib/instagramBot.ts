@@ -31,19 +31,30 @@ import {
   settings,
 } from "@db/schema";
 import {
+  bankTransferIsReady,
+  paystackIsLive,
   resolveDeliveryFee,
+  toBankTransferSettings,
   toBusinessSettings,
   toInstagramSettings,
   toOrderingSettings,
+  toPaystackSettings,
   instagramIsLive,
+  type BankTransferSettings,
   type InstagramSettings,
   type OrderingSettings,
+  type PaystackSettings,
 } from "@contracts/settings";
 import { formatNaira } from "@contracts/money";
 import { formatEtaRange, riderLegMinutes } from "@contracts/orders";
 import { sendMessage, type IgOutbound, type IgQuickReply } from "./instagram";
 import { loadPublicMenu, type PublicMenuCategory, type PublicMenuItem } from "./publicMenu";
 import { placeChannelOrder, isDuplicateKey } from "./placeOrder";
+import {
+  attachReceiptToTransferOrder,
+  createChannelPaymentIntent,
+} from "./payments";
+import { initializeTransaction } from "./paystack";
 import { normalizeWaPhone } from "./whatsappBot";
 import { priceOrderLines, type OrderLineInput } from "../pricing";
 import { log } from "./logger";
@@ -73,6 +84,8 @@ interface SessionContext {
   fulfillment?: "pickup" | "delivery";
   address?: string;
   zoneId?: number | null;
+  /** v58: reference of the open "pay now" intent (state await_payment). */
+  paymentRef?: string;
 }
 
 interface Session {
@@ -92,6 +105,9 @@ interface BotEnv {
   prepNoticeMinutes: number;
   minOrderKobo: number;
   ordering: OrderingSettings;
+  /** v58 checkout payments: Paystack "pay now" + manual bank transfer. */
+  paystack: PaystackSettings;
+  bank: BankTransferSettings;
   menu: PublicMenuCategory[];
   origin: string;
 }
@@ -455,8 +471,7 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
           `Estimated delivery time: *${formatEtaRange(etaMinutes)}* ⏱️`
         : `*Total: ${formatNaira(totalKobo)}*\n` +
           `Name: ${session.ctx.name}\nPhone: ${session.ctx.phone}\nPickup at ${env.businessName}\n` +
-          `Ready in about ${formatEtaRange(etaMinutes)} ⏱️`) +
-      `\n\nPay when ${quote ? "the rider arrives" : "you collect"} — cash, card or transfer.`,
+          `Ready in about ${formatEtaRange(etaMinutes)} ⏱️`),
     quickReplies: [
       { title: "✅ Place order", payload: "confirm" },
       { title: "✖ Cancel", payload: "cancel" },
@@ -464,7 +479,169 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
   });
 }
 
-async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Promise<void> {
+/**
+ * v58 checkout payment choice — same three options as the WhatsApp bot,
+ * rendered as quick-reply chips (Instagram has no interactive lists).
+ */
+function paymentOptionsAvailable(env: BotEnv): boolean {
+  return env.paystack.enabled || bankTransferIsReady(env.bank);
+}
+
+async function sendPaymentChoice(db: Db, env: BotEnv, session: Session): Promise<void> {
+  if (!paymentOptionsAvailable(env)) {
+    await placeOrderFromSession(db, env, session, "handover");
+    return;
+  }
+  session.state = "payment";
+  const priced = await priceOrderLines(db, session.cart);
+  const quote = deliveryQuoteForSession(env, session);
+  const totalKobo = priced.subtotalKobo + (quote?.feeKobo ?? 0);
+  const chips: IgQuickReply[] = [];
+  if (env.paystack.enabled) chips.push({ title: "💳 Pay now online", payload: "pay_now" });
+  if (bankTransferIsReady(env.bank)) chips.push({ title: "🏦 Bank transfer", payload: "pay_transfer" });
+  chips.push({
+    title: session.ctx.fulfillment === "delivery" ? "🤝 Pay on delivery" : "🤝 Pay at pickup",
+    payload: "pay_later",
+  });
+  chips.push({ title: "✖ Cancel", payload: "cancel" });
+  await reply(db, env.ig, session.igSid, {
+    text:
+      `*Total: ${formatNaira(totalKobo)}* — how would you like to pay? 💳\n` +
+      `Paying now confirms your order instantly; transfer needs a quick receipt check.`,
+    quickReplies: chips,
+  });
+}
+
+/** v58 "💳 Pay now": freeze the cart into a payment intent, send the link. */
+async function startBotPayment(db: Db, env: BotEnv, session: Session): Promise<void> {
+  if (session.cart.length === 0 || !session.ctx.name || !session.ctx.phone) {
+    await sendCategories(db, env, session);
+    return;
+  }
+  const fulfillment = session.ctx.fulfillment ?? "pickup";
+  const quote = deliveryQuoteForSession(env, session);
+  if (fulfillment === "delivery" && (!quote || !session.ctx.address)) {
+    await sendZones(db, env, session);
+    return;
+  }
+  try {
+    const live = paystackIsLive(env.paystack);
+    const intent = await createChannelPaymentIntent(db, {
+      channel: "instagram",
+      phone: session.ctx.phone,
+      instagramSid: session.igSid,
+      customerName: session.ctx.name,
+      lines: session.cart,
+      fulfillment,
+      delivery:
+        fulfillment === "delivery" && quote && session.ctx.address
+          ? {
+              address: session.ctx.address,
+              zoneId: quote.zoneId,
+              zoneName: quote.zoneName,
+              feeKobo: quote.feeKobo,
+              etaMinutes: quote.etaMinutes,
+            }
+          : undefined,
+      prepNoticeMinutes: env.prepNoticeMinutes,
+      minOrderKobo: env.minOrderKobo,
+      idempotencyKey: `igpay-${session.igSid}-${session.id}`,
+      origin: env.origin,
+      paystackSecretKey: live ? env.paystack.secretKey : null,
+      initialize: initializeTransaction,
+    });
+    session.state = "await_payment";
+    session.ctx.paymentRef = intent.reference;
+    const payUrl =
+      intent.authorizationUrl ?? `${env.origin}/order/pay/confirm?ref=${intent.reference}`;
+    await reply(db, env.ig, session.igSid, {
+      text:
+        `💳 Pay *${formatNaira(intent.amountKobo)}* securely here:\n${payUrl}\n\n` +
+        `Once it goes through your order is confirmed AUTOMATICALLY — no receipt needed. ` +
+        `The link expires in 30 minutes.\n\n` +
+        `Changed your mind? Type *TRANSFER* for bank transfer or *LATER* to pay on ` +
+        `${fulfillment === "delivery" ? "delivery" : "pickup"}.`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Something went wrong";
+    await reply(db, env.ig, session.igSid, {
+      text: `I couldn't start online payment: ${message}\n\nType *TRANSFER* for bank transfer or *LATER* to pay on ${fulfillment === "delivery" ? "delivery" : "pickup"}.`,
+    });
+  }
+}
+
+/**
+ * v58 receipt intake — an image DM is tied to the customer's latest unpaid
+ * bank-transfer order. Instagram attachments arrive as CDN URLs (no auth
+ * needed); dev payloads may carry the image inline as dataBase64.
+ */
+async function handleReceiptImage(
+  db: Db,
+  env: BotEnv,
+  igSid: string,
+  image: { url?: string; dataBase64?: string },
+): Promise<string> {
+  let mime = "image/jpeg";
+  let dataBase64: string;
+  let bytes: number;
+  if (image.dataBase64) {
+    dataBase64 = image.dataBase64;
+    bytes = Math.floor((dataBase64.length * 3) / 4);
+  } else if (image.url) {
+    try {
+      const res = await fetch(image.url, { signal: AbortSignal.timeout(30_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > 10 * 1024 * 1024) throw new Error("image too large");
+      mime = res.headers.get("content-type")?.split(";")[0] ?? mime;
+      dataBase64 = buf.toString("base64");
+      bytes = buf.byteLength;
+    } catch (err) {
+      log.error("instagram media download failed", { err: String(err) });
+      await reply(db, env.ig, igSid, {
+        text: `I couldn't download that photo 😕 — please send it again (a clear shot of the transfer receipt).`,
+      });
+      return "media-failed";
+    }
+  } else {
+    return "image-ignored";
+  }
+  if (!mime.startsWith("image/")) {
+    await reply(db, env.ig, igSid, {
+      text: `That doesn't look like a photo — please snap the receipt/debit alert and send it as an image 📸`,
+    });
+    return "receipt-not-image";
+  }
+  const attached = await attachReceiptToTransferOrder(db, {
+    channel: "instagram",
+    instagramSid: igSid,
+    mime,
+    dataBase64,
+    bytes,
+  });
+  if (!attached) {
+    await reply(db, env.ig, igSid, {
+      text:
+        `Thanks for the photo! I couldn't match it to an unpaid transfer order on this chat 🤔\n` +
+        `If you're paying for an order, type STATUS <order no> to check it, or STAFF to talk to the team.`,
+    });
+    return "receipt-unmatched";
+  }
+  await reply(db, env.ig, igSid, {
+    text:
+      `📸 *Receipt received* for order *${attached.orderNo}* — thank you!\n` +
+      `The team has been notified and will confirm your payment shortly. ` +
+      `We'll message you here the moment it's marked paid. 🙏`,
+  });
+  return "receipt-attached";
+}
+
+async function placeOrderFromSession(
+  db: Db,
+  env: BotEnv,
+  session: Session,
+  paymentMethod: "handover" | "transfer" = "handover",
+): Promise<void> {
   if (session.cart.length === 0 || !session.ctx.name || !session.ctx.phone) {
     await sendCategories(db, env, session);
     return;
@@ -490,6 +667,7 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
       idempotencyKey: `ig-${session.igSid}-${session.id}`,
       minOrderKobo: env.minOrderKobo,
       fulfillment,
+      paymentMethod,
       delivery:
         fulfillment === "delivery" && quote && session.ctx.address
           ? {
@@ -508,13 +686,25 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
         ? `Estimated delivery time: *${formatEtaRange(placed.etaMinutes)}* ⏱️\n`
         : `Ready in about *${formatEtaRange(placed.etaMinutes)}* ⏱️\n`
       : "";
+    // Bank transfer (v58): order on the board UNPAID — receipt photo into
+    // this chat, staff confirm on the order card, customer gets notified.
+    const paymentLine =
+      paymentMethod === "transfer"
+        ? `*To pay, transfer ${formatNaira(placed.totalKobo)} to:*\n\n` +
+          `🏦 Bank: *${env.bank.bankName}*\n` +
+          `Account: *${env.bank.accountNumber}*\n` +
+          `Name: *${env.bank.accountName}*\n\n` +
+          `Then snap the receipt or debit alert and *send it HERE as a photo* 📸 — ` +
+          `we'll confirm it and fire the kitchen immediately.\n`
+        : `Total: ${formatNaira(placed.totalKobo)} — pay ${fulfillment === "delivery" ? "the rider on arrival" : "at pickup"}.\n`;
     await reply(db, env.ig, session.igSid, {
       text:
         `🎉 Order *${placed.orderNo}* confirmed${placed.duplicate ? " (already placed)" : ""}!\n\n` +
         (placed.feeKobo > 0
           ? `Items: ${formatNaira(placed.subtotalKobo)}\nDelivery: ${formatNaira(placed.feeKobo)}\n`
           : "") +
-        `Total: ${formatNaira(placed.totalKobo)} — pay ${fulfillment === "delivery" ? "the rider on arrival" : "at pickup"}.\n` +
+        (paymentMethod === "transfer" ? `Total: *${formatNaira(placed.totalKobo)}*\n` : "") +
+        paymentLine +
         etaLine +
         (fulfillment === "delivery"
           ? `Deliver to: ${session.ctx.address}\n`
@@ -553,6 +743,8 @@ async function sendStatus(
       deliveryAddress: orders.deliveryAddress,
       deliveryZone: orders.deliveryZone,
       deliveryFeeKobo: orders.deliveryFeeKobo,
+      paymentMethod: orders.paymentMethod,
+      saleId: orders.saleId,
     })
     .from(orders)
     .where(
@@ -601,8 +793,14 @@ async function sendStatus(
         `\nArea: ${order.deliveryZone ?? "Other areas"}` +
         `\nDelivery fee: ${formatNaira(order.deliveryFeeKobo)}`
       : "";
+  const paymentNote =
+    order.saleId
+      ? "\nPayment: ✅ confirmed"
+      : order.paymentMethod === "transfer"
+        ? "\nPayment: 🏦 awaiting transfer confirmation — send your receipt photo here if you haven't."
+        : "";
   await reply(db, env.ig, session.igSid, {
-    text: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}${deliveryNote}`,
+    text: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}${deliveryNote}${paymentNote}`,
   });
 }
 
@@ -634,6 +832,9 @@ export interface InboundArgs {
   text?: string;
   replyId?: string;
   replyTitle?: string;
+  /** v58: inbound image (bank-transfer receipt) — CDN url in live mode,
+   *  inline dataBase64 for dev-simulated payloads. */
+  image?: { url?: string; dataBase64?: string };
   origin: string;
 }
 
@@ -649,9 +850,9 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
       await db.insert(instagramMessages).values({
         igSid,
         direction: "in",
-        kind: "text",
+        kind: args.image ? "image" : "text",
         igMessageId: args.igMessageId,
-        body: (args.text ?? (args.replyTitle ? `[tap] ${args.replyTitle}` : args.replyId ?? "")).slice(0, 4000),
+        body: (args.image ? "[Receipt image]" : (args.text ?? (args.replyTitle ? `[tap] ${args.replyTitle}` : args.replyId ?? ""))).slice(0, 4000),
       });
     } catch (err) {
       if (isDuplicateKey(err)) return "duplicate";
@@ -661,8 +862,8 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     await db.insert(instagramMessages).values({
       igSid,
       direction: "in",
-      kind: "text",
-      body: (args.text ?? args.replyId ?? "").slice(0, 4000),
+      kind: args.image ? "image" : "text",
+      body: (args.image ? "[Receipt image]" : (args.text ?? args.replyId ?? "")).slice(0, 4000),
     });
   }
 
@@ -677,6 +878,8 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     prepNoticeMinutes: ordering.prepNoticeMinutes,
     minOrderKobo: ordering.minOrderKobo,
     ordering,
+    paystack: toPaystackSettings(rows),
+    bank: toBankTransferSettings(rows),
     menu: [],
     origin: args.origin,
   };
@@ -711,6 +914,12 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
       text: `Done — no more messages from us 👋 (Send START anytime to opt back in.)`,
     });
     return "optout";
+  }
+
+  // ── Receipt photos (v58) — handled BEFORE the channel gate: a transfer
+  // receipt for an open order must land even when ordering is closed. ──
+  if (args.image) {
+    return handleReceiptImage(db, env, igSid, args.image);
   }
 
   // ── Channel gate ──
@@ -897,7 +1106,41 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
         await sendCategories(db, env, session);
         return finish("stale-confirm");
       }
-      await placeOrderFromSession(db, env, session);
+      // v58: with payments configured the customer picks HOW to pay first;
+      // otherwise the order goes straight to the board (pay on handover).
+      await sendPaymentChoice(db, env, session);
+      return finish("payment-choice");
+    }
+    if (replyId === "pay_now") {
+      if (session.state !== "payment" && session.state !== "await_payment") {
+        await sendCategories(db, env, session);
+        return finish("stale-pay");
+      }
+      if (!env.paystack.enabled) {
+        await sendPaymentChoice(db, env, session);
+        return finish("pay-unavailable");
+      }
+      await startBotPayment(db, env, session);
+      return finish("pay-link");
+    }
+    if (replyId === "pay_transfer") {
+      if (session.state !== "payment" && session.state !== "await_payment") {
+        await sendCategories(db, env, session);
+        return finish("stale-pay");
+      }
+      if (!bankTransferIsReady(env.bank)) {
+        await sendPaymentChoice(db, env, session);
+        return finish("pay-unavailable");
+      }
+      await placeOrderFromSession(db, env, session, "transfer");
+      return "ordered"; // session retired inside placeOrderFromSession
+    }
+    if (replyId === "pay_later") {
+      if (session.state !== "payment" && session.state !== "await_payment") {
+        await sendCategories(db, env, session);
+        return finish("stale-pay");
+      }
+      await placeOrderFromSession(db, env, session, "handover");
       return "ordered"; // session retired inside placeOrderFromSession
     }
     if (replyId === "cancel") {
@@ -983,6 +1226,21 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     session.ctx.address = text;
     await sendConfirm(db, env, session);
     return finish("confirm");
+  }
+  // v58: mid-checkout payment switches ("TRANSFER" / "LATER" / "PAY").
+  if (session.state === "await_payment" || session.state === "payment") {
+    if (lower === "transfer" && bankTransferIsReady(env.bank)) {
+      await placeOrderFromSession(db, env, session, "transfer");
+      return "ordered";
+    }
+    if (["later", "pay later", "pay on delivery", "pay at pickup"].includes(lower)) {
+      await placeOrderFromSession(db, env, session, "handover");
+      return "ordered";
+    }
+    if (lower === "pay" && env.paystack.enabled) {
+      await startBotPayment(db, env, session);
+      return finish("pay-link-resent");
+    }
   }
   if (session.state === "qty" && /^\d{1,2}$/.test(lower)) {
     const qty = Math.max(1, Math.min(99, Number(lower)));
@@ -1151,6 +1409,27 @@ export async function notifyInstagramOrderStatus(
   } catch (err) {
     // Notifications are best-effort: never let them break the kitchen board.
     log.error("instagram notify wrapper failed", { orderId: args.orderId, err: String(err) });
+  }
+}
+
+/**
+ * One-off outbound text for payment updates (v58) — logged like any reply,
+ * opt-out honored, live send when credentials exist. Best-effort: never throws.
+ */
+export async function sendInstagramText(db: Db, igSidRaw: string, body: string): Promise<void> {
+  try {
+    const igSid = normalizeIgSid(igSidRaw);
+    if (!igSid) return;
+    const [optout] = await db
+      .select()
+      .from(instagramOptouts)
+      .where(eq(instagramOptouts.igSid, igSid))
+      .limit(1);
+    if (optout) return;
+    const rows = await db.select({ key: settings.key, value: settings.value }).from(settings);
+    await reply(db, toInstagramSettings(rows), igSid, { text: body });
+  } catch (err) {
+    log.error("instagram text notify failed", { err: String(err) });
   }
 }
 

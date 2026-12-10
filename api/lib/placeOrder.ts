@@ -75,6 +75,9 @@ export async function placeChannelOrder(
     /** Defaults to pickup — delivery adds its fee to the order total. */
     fulfillment?: "pickup" | "delivery";
     delivery?: DeliveryQuote;
+    /** How the customer will settle (v58): pay on handover (default) or
+     *  manual bank transfer awaiting staff confirmation against a receipt. */
+    paymentMethod?: "handover" | "transfer";
     /** Kitchen prep notice in minutes — the ETA stored on the order is prep
      *  + zone travel (delivery) or prep alone (pickup) (v57). */
     prepNoticeMinutes?: number;
@@ -114,6 +117,7 @@ export async function placeChannelOrder(
           customerName: args.customerName,
           customerPhone: args.phone,
           customerInstagramSid: args.instagramSid ?? null,
+          paymentMethod: args.paymentMethod ?? "handover",
           fulfillment,
           deliveryAddress:
             fulfillment === "delivery" ? (args.delivery?.address ?? null) : null,

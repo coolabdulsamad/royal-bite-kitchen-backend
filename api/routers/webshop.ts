@@ -33,6 +33,11 @@ import {
   toWhatsappSettings,
 } from "@contracts/settings";
 import { overLimit } from "../lib/ratelimit";
+import {
+  etaRemainingMinutes,
+  haversineMeters,
+  liveEtaSeconds,
+} from "@contracts/orders";
 import { priceOrderLines } from "../pricing";
 import { loadPublicMenu } from "../lib/publicMenu";
 import { placeChannelOrder } from "../lib/placeOrder";
@@ -43,6 +48,7 @@ import {
   settlePaymentIntent,
 } from "../lib/payments";
 import { initializeTransaction, verifyTransaction } from "../lib/paystack";
+import { notifyPaymentSettled } from "../lib/paymentNotify";
 import { logEvent } from "../audit";
 import { log } from "../lib/logger";
 
@@ -539,6 +545,8 @@ export const webshopRouter = createRouter({
         totalKobo: order.totalKobo,
         /** True once an online payment settled the bill (saleId linked). */
         paid: order.saleId !== null,
+        /** How the customer settles (v58): handover | transfer | online. */
+        paymentMethod: order.paymentMethod,
         fulfillment: order.fulfillment,
         deliveryAddress: order.deliveryAddress,
         deliveryZone: order.deliveryZone,
@@ -558,6 +566,30 @@ export const webshopRouter = createRouter({
               }
             : null,
         destination,
+        /**
+         * Live speed-based telemetry (v58) — only while delivering with both
+         * a fresh rider fix AND the customer's map pin: straight-line
+         * distance, device speed, and seconds-to-arrival (road-adjusted).
+         * The page counts this down between polls, Glovo-style.
+         */
+        tracking: (() => {
+          if (!riderLive || !destination) return null;
+          const distanceMeters = Math.round(
+            haversineMeters(
+              { lat: order.riderLat!, lng: order.riderLng! },
+              destination,
+            ),
+          );
+          const fallbackSeconds = order.etaMinutes
+            ? etaRemainingMinutes(order.etaMinutes, order.createdAt.toISOString(), Date.now()) * 60
+            : null;
+          return {
+            distanceMeters,
+            speedMs: order.riderSpeed,
+            etaSeconds: liveEtaSeconds(distanceMeters, order.riderSpeed, fallbackSeconds),
+            at: order.riderLocAt ? order.riderLocAt.toISOString() : null,
+          };
+        })(),
         businessName: business.businessName,
         businessPhone: business.businessPhone,
         cancelReason: order.status === "cancelled" ? order.cancelReason : null,
@@ -1987,6 +2019,8 @@ export const webshopRouter = createRouter({
         entityId: settled.orderId,
         detail: `Receipt ${settled.receiptNo} · ₦${(intent.amountKobo / 100).toLocaleString("en-NG")} · Paystack ${intent.reference}`,
       });
+      // Bot checkouts (v58): tell the customer in the chat the order came from.
+      void notifyPaymentSettled(db, intent, settled);
       return {
         ok: true as const,
         status: "paid" as const,
@@ -2076,6 +2110,8 @@ export const webshopRouter = createRouter({
         entityId: settled.orderId,
         detail: `Receipt ${settled.receiptNo} · ₦${(intent.amountKobo / 100).toLocaleString("en-NG")} · DEV-simulated ${intent.reference}`,
       });
+      // Bot checkouts (v58): tell the customer in the chat the order came from.
+      void notifyPaymentSettled(db, intent, settled);
       return {
         ok: true as const,
         status: "paid" as const,

@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   etaRangeMinutes,
+  formatCountdown,
+  formatDistance,
   formatEtaRange,
   etaRemainingMinutes,
+  haversineMeters,
+  LIVE_ETA_MAX_SECONDS,
+  LIVE_ETA_MIN_SECONDS,
+  liveEtaSeconds,
   riderLegMinutes,
 } from "./orders";
 import {
@@ -132,5 +138,58 @@ describe("rider commission setting (v57)", () => {
       { key: "ordering_rider_commission_kobo", value: "80000" },
     ]);
     expect(s.riderCommissionKobo).toBe(80000);
+  });
+});
+
+describe("live ETA from rider speed (v58)", () => {
+  it("haversineMeters measures a known distance", () => {
+    // ~1.11 km per 0.01° of latitude at the equator.
+    const d = haversineMeters({ lat: 9.05, lng: 7.48 }, { lat: 9.06, lng: 7.48 });
+    expect(d).toBeGreaterThan(1050);
+    expect(d).toBeLessThan(1170);
+  });
+
+  it("same point is zero", () => {
+    expect(haversineMeters({ lat: 9, lng: 7 }, { lat: 9, lng: 7 })).toBe(0);
+  });
+
+  it("moving rider: distance × detour ÷ speed + arrival buffer", () => {
+    // 2 km straight-line, 8 m/s (~29 km/h): 2000 × 1.35 / 8 + 90 = 427.5 → 428
+    expect(liveEtaSeconds(2000, 8, null)).toBe(428);
+  });
+
+  it("even at the doorstep the 90 s arrival buffer applies", () => {
+    expect(liveEtaSeconds(0, 20, null)).toBe(90);
+    expect(liveEtaSeconds(50, 20, null)).toBe(93);
+  });
+
+  it("clamps far-away slow rides to the 3 h maximum", () => {
+    expect(liveEtaSeconds(200_000, 1, null)).toBe(LIVE_ETA_MAX_SECONDS);
+  });
+
+  it("a stopped rider falls back to the static ETA", () => {
+    expect(liveEtaSeconds(2000, 0.4, 900)).toBe(900);
+    expect(liveEtaSeconds(2000, null, 900)).toBe(900);
+  });
+
+  it("negative fallback (overdue static ETA) clamps to zero", () => {
+    expect(liveEtaSeconds(2000, null, -120)).toBe(0);
+  });
+
+  it("no fix and no fallback gives null — caller hides the countdown", () => {
+    expect(liveEtaSeconds(2000, null, null)).toBeNull();
+    expect(liveEtaSeconds(2000, undefined, null)).toBeNull();
+  });
+
+  it("formatCountdown renders mm:ss and h:mm:ss", () => {
+    expect(formatCountdown(0)).toBe("00:00");
+    expect(formatCountdown(65)).toBe("01:05");
+    expect(formatCountdown(600)).toBe("10:00");
+    expect(formatCountdown(3661)).toBe("1:01:01");
+  });
+
+  it("formatDistance switches to km at 1000 m", () => {
+    expect(formatDistance(850)).toBe("850 m");
+    expect(formatDistance(2400)).toBe("2.4 km");
   });
 });

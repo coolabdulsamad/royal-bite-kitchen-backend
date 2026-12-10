@@ -4,7 +4,7 @@ import { and, asc, desc, eq, inArray, notInArray, isNull, sql } from "drizzle-or
 import { createRouter } from "../middleware";
 import { permProcedure } from "../auth/guards";
 import { getDb } from "../queries/connection";
-import { orderItems, orders, riderRequests, sales, users } from "@db/schema";
+import { orderItems, orders, paymentReceipts, riderRequests, sales, users } from "@db/schema";
 import {
   ACTIVE_ORDER_STATUSES,
   ORDER_STATUSES,
@@ -13,6 +13,8 @@ import {
 import { priceOrderLines, type ModifierSnapshot } from "../pricing";
 import { notifyWhatsAppOrderStatus } from "../lib/whatsappBot";
 import { notifyInstagramOrderStatus } from "../lib/instagramBot";
+import { recordOrderPayment } from "../lib/payments";
+import { notifyReceiptRejected, notifyTransferConfirmed } from "../lib/paymentNotify";
 import { logEvent } from "../audit";
 
 const lineSchema = z.object({
@@ -151,6 +153,7 @@ export const ordersRouter = createRouter({
           deliveryAddressId: orders.deliveryAddressId,
           riderId: orders.riderId,
           riderOfferStatus: orders.riderOfferStatus,
+          paymentMethod: orders.paymentMethod,
           riderName: sql<string | null>`(
             SELECT ru.name FROM users ru WHERE ru.id = ${orders.riderId} LIMIT 1
           )`.as("rider_name"),
@@ -208,6 +211,24 @@ export const ordersRouter = createRouter({
             )
         : [];
 
+      // Pending transfer receipts so staff can confirm from the board (v58).
+      const pendingRcpts = ids.length
+        ? await db
+            .select({
+              id: paymentReceipts.id,
+              orderId: paymentReceipts.orderId,
+              createdAt: paymentReceipts.createdAt,
+            })
+            .from(paymentReceipts)
+            .where(
+              and(
+                inArray(paymentReceipts.orderId, ids),
+                eq(paymentReceipts.status, "pending"),
+              ),
+            )
+            .orderBy(desc(paymentReceipts.id))
+        : [];
+
       return rows.map((r) => ({
         ...r,
         /** Partner-order receivable state: unsettled → invoiced → settled. */
@@ -228,6 +249,10 @@ export const ordersRouter = createRouter({
             riderId: q.riderId,
             riderName: q.riderName ?? "Rider",
           })),
+        /** Unread transfer-receipt images waiting for confirmation (v58). */
+        pendingReceipts: pendingRcpts
+          .filter((rc) => rc.orderId === r.id)
+          .map((rc) => ({ receiptId: rc.id, at: rc.createdAt.toISOString() })),
         createdAt: r.createdAt.toISOString(),
         updatedAt: r.updatedAt.toISOString(),
         cancelledAt: r.cancelledAt ? r.cancelledAt.toISOString() : null,
@@ -898,6 +923,9 @@ export const ordersRouter = createRouter({
         orderId: z.number().int().positive(),
         lat: z.number().min(-90).max(90),
         lng: z.number().min(-180).max(180),
+        /** Device-reported speed in m/s (Geolocation coords.speed) — powers
+         *  the live countdown on the tracking page (v58). Null = unknown. */
+        speed: z.number().min(0).max(120).nullish(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -914,6 +942,10 @@ export const ordersRouter = createRouter({
           riderLat: Math.round(input.lat * 10000) / 10000,
           riderLng: Math.round(input.lng * 10000) / 10000,
           riderLocAt: new Date(),
+          riderSpeed:
+            input.speed === null || input.speed === undefined
+              ? null
+              : Math.round(input.speed * 100) / 100,
         })
         .where(
           and(
@@ -1000,6 +1032,137 @@ export const ordersRouter = createRouter({
         reason: input.reason,
       });
       return { ok: true as const, orderId: order.id, orderNo: order.orderNo };
+    }),
+
+  // ──────────────────────────────────────────────────────────────────
+  // v58 — bank-transfer receipts: the customer sends the proof photo into
+  // the WhatsApp/Instagram chat; staff review it here and confirm (creates
+  // the sale + ledger rows, marks the order paid, notifies the customer)
+  // or reject (the customer is asked to re-send).
+  // ──────────────────────────────────────────────────────────────────
+
+  /** Receipt metadata for one order (images load separately, on tap). */
+  orderReceipts: permProcedure("orders", "view")
+    .input(z.object({ orderId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const db = getDb();
+      const rows = await db
+        .select({
+          id: paymentReceipts.id,
+          channel: paymentReceipts.channel,
+          mime: paymentReceipts.mime,
+          bytes: paymentReceipts.bytes,
+          status: paymentReceipts.status,
+          createdAt: paymentReceipts.createdAt,
+          reviewerName: sql<string | null>`(
+            SELECT u.name FROM users u WHERE u.id = ${paymentReceipts.reviewedById} LIMIT 1
+          )`.as("reviewer_name"),
+        })
+        .from(paymentReceipts)
+        .where(eq(paymentReceipts.orderId, input.orderId))
+        .orderBy(desc(paymentReceipts.id))
+        .limit(20);
+      return rows.map((r) => ({
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+      }));
+    }),
+
+  /** One receipt image as a data URL — loaded on demand ("View receipt"). */
+  receiptImage: permProcedure("orders", "view")
+    .input(z.object({ receiptId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const db = getDb();
+      const [row] = await db
+        .select({ mime: paymentReceipts.mime, dataBase64: paymentReceipts.dataBase64 })
+        .from(paymentReceipts)
+        .where(eq(paymentReceipts.id, input.receiptId))
+        .limit(1);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Receipt not found" });
+      return { mime: row.mime, dataUrl: `data:${row.mime};base64,${row.dataBase64}` };
+    }),
+
+  /**
+   * "Confirm payment" on the order card: the receipt checked out, so the
+   * order's bill is settled as a transfer sale (items snapshotted from the
+   * order, ledger in-row, order.saleId linked, pending receipts confirmed)
+   * and the customer is told in their chat. Idempotent — a second tap (or
+   * two managers at once) returns the existing sale, never a duplicate.
+   */
+  confirmTransferPayment: permProcedure("orders", "manage")
+    .input(z.object({ orderId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const [order] = await db
+        .select({
+          id: orders.id,
+          orderNo: orders.orderNo,
+          paymentMethod: orders.paymentMethod,
+          saleId: orders.saleId,
+        })
+        .from(orders)
+        .where(eq(orders.id, input.orderId))
+        .limit(1);
+      if (!order) throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
+      if (order.paymentMethod !== "transfer") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Only bank-transfer orders are confirmed here",
+        });
+      }
+      const result = await recordOrderPayment(db, {
+        orderId: order.id,
+        actorStaffId: ctx.staff.sub,
+      });
+      void logEvent(db, {
+        actor: { sub: ctx.staff.sub, name: ctx.staff.name },
+        action: "payment.transfer_confirmed",
+        entityType: "order",
+        entityId: order.id,
+        detail: `${order.orderNo} marked paid by transfer — receipt ${result.receiptNo}${result.duplicate ? " (already confirmed)" : ""}`,
+      });
+      if (!result.duplicate) {
+        void notifyTransferConfirmed(db, { orderId: order.id, receiptNo: result.receiptNo });
+      }
+      return {
+        ok: true as const,
+        orderId: order.id,
+        orderNo: order.orderNo,
+        saleId: result.saleId,
+        receiptNo: result.receiptNo,
+        duplicate: result.duplicate,
+      };
+    }),
+
+  /** Receipt didn't check out — flag it and ask the customer to re-send. */
+  rejectReceipt: permProcedure("orders", "manage")
+    .input(
+      z.object({
+        receiptId: z.number().int().positive(),
+        reason: z.string().trim().max(255).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const db = getDb();
+      const [result] = await db
+        .update(paymentReceipts)
+        .set({ status: "rejected", reviewedById: ctx.staff.sub, reviewedAt: new Date() })
+        .where(and(eq(paymentReceipts.id, input.receiptId), eq(paymentReceipts.status, "pending")));
+      if (result.affectedRows === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "That receipt was already reviewed — refresh the board",
+        });
+      }
+      void logEvent(db, {
+        actor: { sub: ctx.staff.sub, name: ctx.staff.name },
+        action: "payment.receipt_rejected",
+        entityType: "payment_receipt",
+        entityId: input.receiptId,
+        detail: input.reason ?? "Receipt rejected",
+      });
+      void notifyReceiptRejected(db, { receiptId: input.receiptId, reason: input.reason });
+      return { ok: true as const, receiptId: input.receiptId };
     }),
 
   /**

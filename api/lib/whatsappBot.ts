@@ -25,19 +25,30 @@ import {
   whatsappSessions,
 } from "@db/schema";
 import {
+  bankTransferIsReady,
+  paystackIsLive,
   resolveDeliveryFee,
+  toBankTransferSettings,
   toBusinessSettings,
   toOrderingSettings,
+  toPaystackSettings,
   toWhatsappSettings,
   whatsappIsLive,
+  type BankTransferSettings,
   type OrderingSettings,
+  type PaystackSettings,
   type WhatsAppSettings,
 } from "@contracts/settings";
 import { formatNaira } from "@contracts/money";
 import { formatEtaRange, riderLegMinutes } from "@contracts/orders";
-import { sendMessage, type OutboundMessage } from "./whatsapp";
+import { downloadMedia, sendMessage, type OutboundMessage } from "./whatsapp";
 import { loadPublicMenu, type PublicMenuCategory, type PublicMenuItem } from "./publicMenu";
 import { placeChannelOrder, isDuplicateKey } from "./placeOrder";
+import {
+  attachReceiptToTransferOrder,
+  createChannelPaymentIntent,
+} from "./payments";
+import { initializeTransaction } from "./paystack";
 import { priceOrderLines, type OrderLineInput } from "../pricing";
 import { log } from "./logger";
 import type { getDb } from "../queries/connection";
@@ -69,6 +80,8 @@ interface SessionContext {
   fulfillment?: "pickup" | "delivery";
   address?: string;
   zoneId?: number | null;
+  /** v58: reference of the open "pay now" intent (state await_payment). */
+  paymentRef?: string;
 }
 
 interface Session {
@@ -87,6 +100,9 @@ interface BotEnv {
   prepNoticeMinutes: number;
   minOrderKobo: number;
   ordering: OrderingSettings;
+  /** v58 checkout payments: Paystack "pay now" + manual bank transfer. */
+  paystack: PaystackSettings;
+  bank: BankTransferSettings;
   menu: PublicMenuCategory[];
   origin: string;
 }
@@ -475,8 +491,7 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
           `Estimated delivery time: *${formatEtaRange(etaMinutes)}* ⏱️`
         : `*Total: ${formatNaira(totalKobo)}*\n` +
           `Name: ${session.ctx.name}\nPickup at ${env.businessName}\n` +
-          `Ready in about ${formatEtaRange(etaMinutes)} ⏱️`) +
-      `\n\nPay when ${quote ? "the rider arrives" : "you collect"} — cash, card or transfer.`,
+          `Ready in about ${formatEtaRange(etaMinutes)} ⏱️`),
     buttons: [
       { id: "confirm", title: "✅ Place order" },
       { id: "cancel", title: "✖ Cancel" },
@@ -484,7 +499,192 @@ async function sendConfirm(db: Db, env: BotEnv, session: Session): Promise<void>
   });
 }
 
-async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Promise<void> {
+/**
+ * v58 checkout payment choice — after the customer confirms the order they
+ * pick HOW to pay: Paystack "pay now" (order is created when the money
+ * settles), bank transfer (order placed now, receipt photo confirms it), or
+ * pay on handover (the classic flow). When neither online nor transfer is
+ * configured the bot skips this step entirely and places the order.
+ */
+function paymentOptionsAvailable(env: BotEnv): boolean {
+  return env.paystack.enabled || bankTransferIsReady(env.bank);
+}
+
+async function sendPaymentChoice(db: Db, env: BotEnv, session: Session): Promise<void> {
+  if (!paymentOptionsAvailable(env)) {
+    await placeOrderFromSession(db, env, session, "handover");
+    return;
+  }
+  session.state = "payment";
+  const priced = await priceOrderLines(db, session.cart);
+  const quote = deliveryQuoteForSession(env, session);
+  const totalKobo = priced.subtotalKobo + (quote?.feeKobo ?? 0);
+  const rows: { id: string; title: string; description: string }[] = [];
+  if (env.paystack.enabled) {
+    rows.push({
+      id: "pay_now",
+      title: "💳 Pay now online",
+      description: "Card, bank or USSD — confirmed instantly",
+    });
+  }
+  if (bankTransferIsReady(env.bank)) {
+    rows.push({
+      id: "pay_transfer",
+      title: "🏦 Bank transfer",
+      description: "Send your receipt here to confirm",
+    });
+  }
+  rows.push({
+    id: "pay_later",
+    title: session.ctx.fulfillment === "delivery" ? "🤝 Pay on delivery" : "🤝 Pay at pickup",
+    description: "Cash, card or transfer on handover",
+  });
+  rows.push({ id: "cancel", title: "✖ Cancel order", description: "Back to your cart" });
+  await reply(db, env.wa, session.phone, {
+    type: "list",
+    body:
+      `*Total: ${formatNaira(totalKobo)}* — how would you like to pay? 💳\n` +
+      `Paying now confirms your order instantly; transfer needs a quick receipt check.`,
+    buttonLabel: "Choose payment",
+    sectionTitle: "Payment",
+    rows,
+  });
+}
+
+/** v58 "💳 Pay now": freeze the cart into a payment intent, send the link. */
+async function startBotPayment(db: Db, env: BotEnv, session: Session): Promise<void> {
+  if (session.cart.length === 0 || !session.ctx.name) {
+    await sendCategories(db, env, session);
+    return;
+  }
+  const fulfillment = session.ctx.fulfillment ?? "pickup";
+  const quote = deliveryQuoteForSession(env, session);
+  if (fulfillment === "delivery" && (!quote || !session.ctx.address)) {
+    await sendZones(db, env, session);
+    return;
+  }
+  try {
+    const live = paystackIsLive(env.paystack);
+    const intent = await createChannelPaymentIntent(db, {
+      channel: "whatsapp",
+      phone: session.phone,
+      customerName: session.ctx.name,
+      lines: session.cart,
+      fulfillment,
+      delivery:
+        fulfillment === "delivery" && quote && session.ctx.address
+          ? {
+              address: session.ctx.address,
+              zoneId: quote.zoneId,
+              zoneName: quote.zoneName,
+              feeKobo: quote.feeKobo,
+              etaMinutes: quote.etaMinutes,
+            }
+          : undefined,
+      prepNoticeMinutes: env.prepNoticeMinutes,
+      minOrderKobo: env.minOrderKobo,
+      idempotencyKey: `wapay-${session.phone}-${session.id}`,
+      origin: env.origin,
+      paystackSecretKey: live ? env.paystack.secretKey : null,
+      initialize: initializeTransaction,
+    });
+    session.state = "await_payment";
+    session.ctx.paymentRef = intent.reference;
+    const payUrl =
+      intent.authorizationUrl ?? `${env.origin}/order/pay/confirm?ref=${intent.reference}`;
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body:
+        `💳 Pay *${formatNaira(intent.amountKobo)}* securely here:\n${payUrl}\n\n` +
+        `Once it goes through your order is confirmed AUTOMATICALLY — no receipt needed. ` +
+        `The link expires in 30 minutes.\n\n` +
+        `Changed your mind? Type *TRANSFER* for bank transfer or *LATER* to pay on ` +
+        `${fulfillment === "delivery" ? "delivery" : "pickup"}.`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Something went wrong";
+    await reply(db, env.wa, session.phone, {
+      type: "text",
+      body: `I couldn't start online payment: ${message}\n\nType *TRANSFER* for bank transfer or *LATER* to pay on ${fulfillment === "delivery" ? "delivery" : "pickup"}.`,
+    });
+  }
+}
+
+/**
+ * v58 receipt intake — a photo sent into the chat is tied to the customer's
+ * latest unpaid bank-transfer order and surfaced on the staff order card
+ * ("View receipt" → confirm marks paid). Runs even when ordering is closed:
+ * a receipt for an open order must never bounce off the channel gate.
+ */
+async function handleReceiptImage(
+  db: Db,
+  env: BotEnv,
+  phone: string,
+  image: { mediaId?: string; mimeType?: string; dataBase64?: string },
+): Promise<string> {
+  let mime = image.mimeType ?? "image/jpeg";
+  let dataBase64: string;
+  let bytes: number;
+  if (image.dataBase64) {
+    // Dev-mode simulated payloads carry the image inline.
+    dataBase64 = image.dataBase64;
+    bytes = Math.floor((dataBase64.length * 3) / 4);
+  } else if (image.mediaId && whatsappIsLive(env.wa)) {
+    try {
+      const media = await downloadMedia(env.wa.accessToken, image.mediaId);
+      mime = media.mime;
+      dataBase64 = media.data.toString("base64");
+      bytes = media.data.byteLength;
+    } catch (err) {
+      log.error("whatsapp media download failed", { err: String(err) });
+      await reply(db, env.wa, phone, {
+        type: "text",
+        body: `I couldn't download that photo 😕 — please send it again (a clear shot of the transfer receipt).`,
+      });
+      return "media-failed";
+    }
+  } else {
+    return "image-ignored";
+  }
+  if (!mime.startsWith("image/")) {
+    await reply(db, env.wa, phone, {
+      type: "text",
+      body: `That doesn't look like a photo — please snap the receipt/debit alert and send it as an image 📸`,
+    });
+    return "receipt-not-image";
+  }
+  const attached = await attachReceiptToTransferOrder(db, {
+    channel: "whatsapp",
+    senderPhone: phone,
+    mime,
+    dataBase64,
+    bytes,
+  });
+  if (!attached) {
+    await reply(db, env.wa, phone, {
+      type: "text",
+      body:
+        `Thanks for the photo! I couldn't match it to an unpaid transfer order on this number 🤔\n` +
+        `If you're paying for an order, type STATUS <order no> to check it, or STAFF to talk to the team.`,
+    });
+    return "receipt-unmatched";
+  }
+  await reply(db, env.wa, phone, {
+    type: "text",
+    body:
+      `📸 *Receipt received* for order *${attached.orderNo}* — thank you!\n` +
+      `The team has been notified and will confirm your payment shortly. ` +
+      `We'll message you here the moment it's marked paid. 🙏`,
+  });
+  return "receipt-attached";
+}
+
+async function placeOrderFromSession(
+  db: Db,
+  env: BotEnv,
+  session: Session,
+  paymentMethod: "handover" | "transfer" = "handover",
+): Promise<void> {
   if (session.cart.length === 0 || !session.ctx.name) {
     await sendCategories(db, env, session);
     return;
@@ -510,6 +710,7 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
       idempotencyKey: `wa-${session.phone}-${session.id}`,
       minOrderKobo: env.minOrderKobo,
       fulfillment,
+      paymentMethod,
       delivery:
         fulfillment === "delivery" && quote && session.ctx.address
           ? {
@@ -528,6 +729,18 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
         ? `Estimated delivery time: *${formatEtaRange(placed.etaMinutes)}* ⏱️\n`
         : `Ready in about *${formatEtaRange(placed.etaMinutes)}* ⏱️\n`
       : "";
+    // Bank transfer (v58): the order is on the board UNPAID — the customer
+    // sends the receipt photo into this chat and staff confirm it on the
+    // order card, which marks the order paid and notifies the customer.
+    const paymentLine =
+      paymentMethod === "transfer"
+        ? `*To pay, transfer ${formatNaira(placed.totalKobo)} to:*\n\n` +
+          `🏦 Bank: *${env.bank.bankName}*\n` +
+          `Account: *${env.bank.accountNumber}*\n` +
+          `Name: *${env.bank.accountName}*\n\n` +
+          `Then snap the receipt or debit alert and *send it HERE as a photo* 📸 — ` +
+          `we'll confirm it and fire the kitchen immediately.\n`
+        : `Total: ${formatNaira(placed.totalKobo)} — pay ${fulfillment === "delivery" ? "the rider on arrival" : "at pickup"}.\n`;
     await reply(db, env.wa, session.phone, {
       type: "text",
       body:
@@ -535,7 +748,8 @@ async function placeOrderFromSession(db: Db, env: BotEnv, session: Session): Pro
         (placed.feeKobo > 0
           ? `Items: ${formatNaira(placed.subtotalKobo)}\nDelivery: ${formatNaira(placed.feeKobo)}\n`
           : "") +
-        `Total: ${formatNaira(placed.totalKobo)} — pay ${fulfillment === "delivery" ? "the rider on arrival" : "at pickup"}.\n` +
+        (paymentMethod === "transfer" ? `Total: *${formatNaira(placed.totalKobo)}*\n` : "") +
+        paymentLine +
         etaLine +
         (fulfillment === "delivery"
           ? `Deliver to: ${session.ctx.address}\n`
@@ -573,6 +787,8 @@ async function sendStatus(
       deliveryAddress: orders.deliveryAddress,
       deliveryZone: orders.deliveryZone,
       deliveryFeeKobo: orders.deliveryFeeKobo,
+      paymentMethod: orders.paymentMethod,
+      saleId: orders.saleId,
     })
     .from(orders)
     .where(and(eq(orders.orderNo, orderNo), inArray(orders.source, ["web", "whatsapp"])))
@@ -604,9 +820,15 @@ async function sendStatus(
         `\nArea: ${order.deliveryZone ?? "Other areas"}` +
         `\nDelivery fee: ${formatNaira(order.deliveryFeeKobo)}`
       : "";
+  const paymentNote =
+    order.saleId
+      ? "\nPayment: ✅ confirmed"
+      : order.paymentMethod === "transfer"
+        ? "\nPayment: 🏦 awaiting transfer confirmation — send your receipt photo here if you haven't."
+        : "";
   await reply(db, env.wa, phone, {
     type: "text",
-    body: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}${deliveryNote}`,
+    body: `Order *${order.orderNo}* is ${statusText[order.status] ?? order.status}${deliveryNote}${paymentNote}`,
   });
 }
 
@@ -635,6 +857,10 @@ export interface InboundArgs {
   replyId?: string;
   replyTitle?: string;
   profileName?: string;
+  /** v58: inbound photo (bank-transfer receipt). Live payloads carry the
+   *  Meta media id (downloaded with the access token); dev payloads may
+   *  carry the image inline as dataBase64. */
+  image?: { mediaId?: string; mimeType?: string; dataBase64?: string };
   origin: string;
 }
 
@@ -650,9 +876,9 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
       await db.insert(whatsappMessages).values({
         phone,
         direction: "in",
-        kind: "text",
+        kind: args.image ? "image" : "text",
         waMessageId: args.waMessageId,
-        body: (args.text ?? (args.replyTitle ? `[tap] ${args.replyTitle}` : args.replyId ?? "")).slice(0, 4000),
+        body: (args.image ? "[Receipt image]" : (args.text ?? (args.replyTitle ? `[tap] ${args.replyTitle}` : args.replyId ?? ""))).slice(0, 4000),
       });
     } catch (err) {
       if (isDuplicateKey(err)) return "duplicate";
@@ -662,8 +888,8 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     await db.insert(whatsappMessages).values({
       phone,
       direction: "in",
-      kind: "text",
-      body: (args.text ?? args.replyId ?? "").slice(0, 4000),
+      kind: args.image ? "image" : "text",
+      body: (args.image ? "[Receipt image]" : (args.text ?? args.replyId ?? "")).slice(0, 4000),
     });
   }
 
@@ -678,6 +904,8 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
     prepNoticeMinutes: ordering.prepNoticeMinutes,
     minOrderKobo: ordering.minOrderKobo,
     ordering,
+    paystack: toPaystackSettings(rows),
+    bank: toBankTransferSettings(rows),
     menu: [],
     origin: args.origin,
   };
@@ -714,6 +942,12 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
       body: `Done — no more messages from us 👋 (Send START anytime to opt back in.)`,
     });
     return "optout";
+  }
+
+  // ── Receipt photos (v58) — handled BEFORE the channel gate: a transfer
+  // receipt for an open order must land even when ordering is closed. ──
+  if (args.image) {
+    return handleReceiptImage(db, env, phone, args.image);
   }
 
   // ── Channel gate ──
@@ -897,7 +1131,41 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
         await sendCategories(db, env, session);
         return finish("stale-confirm");
       }
-      await placeOrderFromSession(db, env, session);
+      // v58: with payments configured the customer picks HOW to pay first;
+      // otherwise the order goes straight to the board (pay on handover).
+      await sendPaymentChoice(db, env, session);
+      return finish("payment-choice");
+    }
+    if (replyId === "pay_now") {
+      if (session.state !== "payment" && session.state !== "await_payment") {
+        await sendCategories(db, env, session);
+        return finish("stale-pay");
+      }
+      if (!env.paystack.enabled) {
+        await sendPaymentChoice(db, env, session);
+        return finish("pay-unavailable");
+      }
+      await startBotPayment(db, env, session);
+      return finish("pay-link");
+    }
+    if (replyId === "pay_transfer") {
+      if (session.state !== "payment" && session.state !== "await_payment") {
+        await sendCategories(db, env, session);
+        return finish("stale-pay");
+      }
+      if (!bankTransferIsReady(env.bank)) {
+        await sendPaymentChoice(db, env, session);
+        return finish("pay-unavailable");
+      }
+      await placeOrderFromSession(db, env, session, "transfer");
+      return "ordered"; // session retired inside placeOrderFromSession
+    }
+    if (replyId === "pay_later") {
+      if (session.state !== "payment" && session.state !== "await_payment") {
+        await sendCategories(db, env, session);
+        return finish("stale-pay");
+      }
+      await placeOrderFromSession(db, env, session, "handover");
       return "ordered"; // session retired inside placeOrderFromSession
     }
     if (replyId === "cancel") {
@@ -985,6 +1253,22 @@ export async function handleInbound(db: Db, args: InboundArgs): Promise<string> 
       session.ctx = { profileName: session.ctx.profileName };
       await sendCart(db, env, session, `Added ${qty}× ${findItem(env.menu, itemId)?.name ?? "item"} ✅`);
       return finish("added");
+    }
+  }
+  // v58: mid-checkout payment switches — the customer changed their mind at
+  // the Paystack link ("TRANSFER" / "LATER") or wants the link again ("PAY").
+  if (session.state === "await_payment" || session.state === "payment") {
+    if (lower === "transfer" && bankTransferIsReady(env.bank)) {
+      await placeOrderFromSession(db, env, session, "transfer");
+      return "ordered";
+    }
+    if (["later", "pay later", "pay on delivery", "pay at pickup"].includes(lower)) {
+      await placeOrderFromSession(db, env, session, "handover");
+      return "ordered";
+    }
+    if (lower === "pay" && env.paystack.enabled) {
+      await startBotPayment(db, env, session);
+      return finish("pay-link-resent");
     }
   }
   // Ordinal / name matching against the last list we showed.
@@ -1118,6 +1402,27 @@ export async function notifyWhatsAppOrderStatus(
   } catch (err) {
     // Notifications are best-effort: never let them break the kitchen board.
     log.error("whatsapp notify wrapper failed", { orderId: args.orderId, err: String(err) });
+  }
+}
+
+/**
+ * One-off outbound text for payment updates (v58) — logged like any reply,
+ * opt-out honored, live send when credentials exist. Best-effort: never throws.
+ */
+export async function sendWhatsAppText(db: Db, phoneRaw: string, body: string): Promise<void> {
+  try {
+    const phone = normalizeWaPhone(phoneRaw);
+    if (phone.length < 7) return;
+    const [optout] = await db
+      .select()
+      .from(whatsappOptouts)
+      .where(eq(whatsappOptouts.phone, phone))
+      .limit(1);
+    if (optout) return;
+    const rows = await db.select({ key: settings.key, value: settings.value }).from(settings);
+    await reply(db, toWhatsappSettings(rows), phone, { type: "text", body });
+  } catch (err) {
+    log.error("whatsapp text notify failed", { err: String(err) });
   }
 }
 

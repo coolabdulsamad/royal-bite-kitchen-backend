@@ -51,6 +51,8 @@ interface MetaMessage {
     button_reply?: { id: string; title: string };
     list_reply?: { id: string; title: string; description?: string };
   };
+  /** v58: inbound photos (bank-transfer receipts) arrive as media ids. */
+  image?: { id?: string; mime_type?: string };
 }
 
 interface MetaWebhookBody {
@@ -119,6 +121,10 @@ whatsappWebhook.post("/whatsapp", async (c) => {
             replyTitle:
               msg.type === "interactive"
                 ? (msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title)
+                : undefined,
+            image:
+              msg.type === "image" && msg.image?.id
+                ? { mediaId: msg.image.id, mimeType: msg.image.mime_type }
                 : undefined,
             profileName,
             origin,

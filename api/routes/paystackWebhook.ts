@@ -9,6 +9,7 @@ import {
   settlePaymentIntent,
 } from "../lib/payments";
 import { verifyTransaction, verifyWebhookSignature } from "../lib/paystack";
+import { notifyPaymentSettled } from "../lib/paymentNotify";
 import { logEvent } from "../audit";
 import { log } from "../lib/logger";
 
@@ -125,5 +126,7 @@ paystackWebhook.post("/paystack", async (c) => {
     entityId: settled.orderId,
     detail: `Receipt ${settled.receiptNo} · ₦${(intent.amountKobo / 100).toLocaleString("en-NG")} · Paystack webhook ${reference}`,
   });
+  // Bot checkouts (v58): tell the customer in the chat the order came from.
+  void notifyPaymentSettled(db, intent, settled);
   return c.json({ ok: true, duplicate: settled.duplicate });
 });

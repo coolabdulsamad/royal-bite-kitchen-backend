@@ -69,6 +69,11 @@ const staffProfileInput = {
   nextOfKinPhone: z.string().trim().max(40).nullish(),
   bankName: z.string().trim().max(80).nullish(),
   bankAccountNumber: z.string().trim().max(20).nullish(),
+  nin: z
+    .string()
+    .trim()
+    .regex(/^\d{11}$/, "NIN must be exactly 11 digits")
+    .nullish(),
   salaryNote: z.string().trim().max(255).nullish(),
 } as const;
 
@@ -113,6 +118,7 @@ function fullUser(u: User) {
     nextOfKinPhone: u.nextOfKinPhone,
     bankName: u.bankName,
     bankAccountNumber: u.bankAccountNumber,
+    nin: u.nin,
     salaryKobo: u.salaryKobo,
     salaryNote: u.salaryNote,
   };

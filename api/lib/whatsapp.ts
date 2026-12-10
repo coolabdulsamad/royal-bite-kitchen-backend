@@ -118,6 +118,48 @@ export async function sendMessage(
 }
 
 /**
+ * Download inbound media (v58 — bank-transfer receipt photos). Meta's flow is
+ * two-step: the media id resolves to a temporary CDN url, then that url is
+ * fetched with the same Bearer token. Capped at 10 MB — a phone photo of a
+ * receipt is a few hundred KB; anything bigger is refused before it can
+ * inflate the database row.
+ */
+const MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+
+export async function downloadMedia(
+  accessToken: string,
+  mediaId: string,
+): Promise<{ mime: string; data: Buffer }> {
+  const metaRes = await fetch(`${GRAPH_BASE}/${mediaId}`, {
+    headers: { authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  const meta = (await metaRes.json().catch(() => null)) as {
+    url?: string;
+    mime_type?: string;
+    error?: { message?: string };
+  } | null;
+  if (!metaRes.ok || !meta?.url) {
+    throw new WhatsAppError(meta?.error?.message ?? "Media lookup failed", metaRes.status);
+  }
+  const fileRes = await fetch(meta.url, {
+    headers: { authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!fileRes.ok) {
+    throw new WhatsAppError(`Media download HTTP ${fileRes.status}`, fileRes.status);
+  }
+  const buf = Buffer.from(await fileRes.arrayBuffer());
+  if (buf.byteLength > MEDIA_MAX_BYTES) {
+    throw new WhatsAppError("Media too large", 413);
+  }
+  return {
+    mime: meta.mime_type ?? fileRes.headers.get("content-type") ?? "image/jpeg",
+    data: buf,
+  };
+}
+
+/**
  * Verify X-Hub-Signature-256 against the raw request body. Format-checked
  * first ("sha256=" + 64 hex) so timingSafeEqual never throws on garbage.
  */

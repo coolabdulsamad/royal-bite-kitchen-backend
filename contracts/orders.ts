@@ -158,3 +158,89 @@ export function etaRemainingMinutes(
 export function riderLegMinutes(etaMinutes: number, prepNoticeMinutes: number): number {
   return Math.max(5, Math.round(etaMinutes) - Math.max(0, prepNoticeMinutes));
 }
+
+// ---------------------------------------------------------------------------
+// Payment method (v58) — how the customer settles a channel order:
+//   handover = pay the rider on arrival / pay at pickup (default),
+//   transfer = manual bank transfer, staff confirms against a receipt image,
+//   online   = Paystack, auto-settled by the webhook/return-page verify.
+// ---------------------------------------------------------------------------
+export const ORDER_PAYMENT_METHODS = ["handover", "transfer", "online"] as const;
+export type OrderPaymentMethod = (typeof ORDER_PAYMENT_METHODS)[number];
+
+export const ORDER_PAYMENT_METHOD_LABEL: Record<OrderPaymentMethod, string> = {
+  handover: "Pay on handover",
+  transfer: "Bank transfer",
+  online: "Paid online",
+};
+
+// ---------------------------------------------------------------------------
+// Live speed-based ETA (v58) — while a rider is delivering, the tracking page
+// counts down from REAL movement: straight-line distance rider → destination
+// divided by the device-reported speed, re-anchored on every GPS poll (Glovo-
+// style). Falls back to the static ETA whenever GPS speed is unavailable.
+// ---------------------------------------------------------------------------
+
+export interface GeoPoint {
+  lat: number;
+  lng: number;
+}
+
+const EARTH_RADIUS_M = 6_371_000;
+
+/** Great-circle distance in meters between two lat/lng fixes. */
+export function haversineMeters(a: GeoPoint, b: GeoPoint): number {
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** Roads aren't straight lines — riders cover ~1.35× the crow-flies distance. */
+export const ROAD_DETOUR_FACTOR = 1.35;
+/** Grace period added for parking / door knock / handoff (seconds). */
+export const ARRIVAL_BUFFER_SECONDS = 90;
+/** Below this speed (m/s) GPS drift looks like movement — treat as "stopped". */
+export const MIN_MOVING_SPEED_MS = 1.0;
+/** Sanity caps: never under a minute, never over 3 hours. */
+export const LIVE_ETA_MIN_SECONDS = 60;
+export const LIVE_ETA_MAX_SECONDS = 3 * 3600;
+
+/**
+ * Seconds until arrival from live telemetry. Uses device speed when the
+ * rider is actually moving; otherwise falls back to the static estimate
+ * (fallbackSeconds — remaining time from the stored ETA, or null → null).
+ */
+export function liveEtaSeconds(
+  distanceMeters: number,
+  speedMs: number | null | undefined,
+  fallbackSeconds: number | null,
+): number | null {
+  if (speedMs !== null && speedMs !== undefined && speedMs >= MIN_MOVING_SPEED_MS) {
+    const road = Math.max(0, distanceMeters) * ROAD_DETOUR_FACTOR;
+    const eta = Math.round(road / speedMs) + ARRIVAL_BUFFER_SECONDS;
+    return Math.min(LIVE_ETA_MAX_SECONDS, Math.max(LIVE_ETA_MIN_SECONDS, eta));
+  }
+  if (fallbackSeconds === null) return null;
+  return Math.min(LIVE_ETA_MAX_SECONDS, Math.max(0, Math.round(fallbackSeconds)));
+}
+
+/** "1.2 km" / "450 m" — distance remaining for the tracking page. */
+export function formatDistance(meters: number): string {
+  if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
+  return `${Math.max(0, Math.round(meters))} m`;
+}
+
+/** "12:34" — mm:ss countdown for the live ETA banner (hours collapse to h:mm). */
+export function formatCountdown(totalSeconds: number): string {
+  const s = Math.max(0, Math.round(totalSeconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}

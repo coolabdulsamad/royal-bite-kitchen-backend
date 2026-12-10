@@ -54,6 +54,8 @@ interface IgMessagingEvent {
     text?: string;
     is_echo?: boolean;
     quick_reply?: { payload?: string };
+    /** v58: image DMs (bank-transfer receipts) arrive as CDN attachments. */
+    attachments?: { type?: string; payload?: { url?: string } }[];
   };
   delivery?: unknown;
   read?: unknown;
@@ -104,7 +106,10 @@ instagramWebhook.post("/instagram", async (c) => {
       // Skip events that carry neither a message nor a postback.
       const text = event.message?.text;
       const replyId = event.message?.quick_reply?.payload ?? event.postback?.payload;
-      if (text === undefined && !replyId) continue;
+      const imageAttachment = event.message?.attachments?.find(
+        (a) => a.type === "image" && a.payload?.url,
+      );
+      if (text === undefined && !replyId && !imageAttachment) continue;
       // Per-sender flood cap (Meta's egress IPs are shared, so IP-keyed
       // limits would punish every customer for one spammer).
       if (overLimitKey("igbot", senderId, 30, 60_000)) {
@@ -119,6 +124,7 @@ instagramWebhook.post("/instagram", async (c) => {
           text,
           replyId,
           replyTitle: event.postback?.title,
+          image: imageAttachment ? { url: imageAttachment.payload!.url } : undefined,
           origin,
         });
         results.push(outcome);

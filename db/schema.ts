@@ -6,6 +6,7 @@ import {
   double,
   index,
   int,
+  mediumtext,
   mysqlEnum,
   mysqlTable,
   serial,
@@ -49,6 +50,8 @@ export const users = mysqlTable("users", {
   /** Monthly gross salary in kobo — the salary structure payroll runs start from. */
   salaryKobo: int("salary_kobo"),
   salaryNote: varchar("salary_note", { length: 255 }),
+  /** National Identification Number (v58) — 11-digit NIMC identity number. */
+  nin: varchar("nin", { length: 20 }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
 });
@@ -717,8 +720,20 @@ export const orders = mysqlTable(
     riderLat: double("rider_lat"),
     riderLng: double("rider_lng"),
     riderLocAt: timestamp("rider_loc_at"),
+    /** Device-reported speed (m/s) from the rider's last GPS fix (v58) —
+     *  powers the live speed-based countdown on the tracking page. */
+    riderSpeed: double("rider_speed"),
     /** Point estimate (prep + zone travel) snapshotted at order time (v57). */
     etaMinutes: int("eta_minutes"),
+    /**
+     * How the customer settles the bill (v58): "handover" = pay the rider /
+     * at pickup, "transfer" = manual bank transfer confirmed by staff against
+     * a receipt image, "online" = Paystack auto-settled. Informational — the
+     * truth is sale_id (set = paid).
+     */
+    paymentMethod: mysqlEnum("payment_method", ["handover", "transfer", "online"])
+      .notNull()
+      .default("handover"),
     /** Claimed by the first board screen that printed the kitchen ticket. */
     kitchenPrintedAt: timestamp("kitchen_printed_at"),
   },
@@ -1168,6 +1183,14 @@ export const paymentIntents = mysqlTable(
       () => sales.id,
     ),
     paidAt: timestamp("paid_at"),
+    /**
+     * Which storefront started this payment (v58): "web" checkout or a bot
+     * chat ("whatsapp" / "instagram"). Settle stamps it onto order.source so
+     * bot-paid orders notify the customer in the right chat.
+     */
+    channel: varchar("channel", { length: 16 }).notNull().default("web"),
+    /** Instagram-scoped sender id for bot payments — settles onto the order. */
+    instagramSid: varchar("instagram_sid", { length: 40 }),
     /** Unpaid intents die after 30 minutes — a stale quote is never payable. */
     expiresAt: timestamp("expires_at").notNull(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -1179,6 +1202,56 @@ export const paymentIntents = mysqlTable(
 );
 
 export type PaymentIntent = typeof paymentIntents.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Payment receipts (v58) — bank-transfer proof photos a customer sends into
+// the WhatsApp / Instagram chat. The bot ties each image to their latest
+// unpaid transfer order; staff review it on the order card ("View receipt")
+// and confirm (creates the sale + ledger rows) or reject (customer re-sends).
+// Image bytes live IN the database (base64) because the deploy filesystem is
+// ephemeral — a redeploy must never lose payment evidence.
+// ---------------------------------------------------------------------------
+
+export const paymentReceipts = mysqlTable(
+  "payment_receipts",
+  {
+    id: serial("id").primaryKey(),
+    orderId: bigint("order_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => orders.id),
+    /** Chat the image arrived on — "whatsapp" | "instagram". */
+    channel: varchar("channel", { length: 16 }).notNull().default("whatsapp"),
+    /** Sender phone (WhatsApp) or null (Instagram, matched by ig_sid). */
+    senderPhone: varchar("sender_phone", { length: 20 }),
+    mime: varchar("mime", { length: 40 }).notNull().default("image/jpeg"),
+    /** Base64 image bytes — mediumtext holds ~16 MB, phone photos fit easily. */
+    dataBase64: mediumtext("data_base64").notNull(),
+    /** Original byte length (pre-base64), for sanity display. */
+    bytes: int("bytes").notNull().default(0),
+    status: mysqlEnum("status", ["pending", "confirmed", "rejected"])
+      .notNull()
+      .default("pending"),
+    reviewedById: bigint("reviewed_by_id", { mode: "number", unsigned: true }).references(
+      () => users.id,
+    ),
+    reviewedAt: timestamp("reviewed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("payment_receipts_order_idx").on(table.orderId),
+    index("payment_receipts_status_idx").on(table.status),
+  ],
+);
+
+export const paymentReceiptsRelations = relations(paymentReceipts, ({ one }) => ({
+  order: one(orders, { fields: [paymentReceipts.orderId], references: [orders.id] }),
+  reviewedBy: one(users, {
+    fields: [paymentReceipts.reviewedById],
+    references: [users.id],
+  }),
+}));
+
+export type PaymentReceipt = typeof paymentReceipts.$inferSelect;
 
 // ---------------------------------------------------------------------------
 // WhatsApp ordering bot (v44 / Phase 5) — one active session per phone holds
