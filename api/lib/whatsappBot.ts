@@ -111,8 +111,13 @@ async function reply(
   try {
     await sendMessage(wa.accessToken, wa.phoneNumberId, phone, msg);
   } catch (err) {
-    // Never let a Meta outage break the conversation record — the log row
-    // above is already written, and the next inbound message re-syncs state.
+    // Persist the failure into the conversation log — deployment logs are
+    // hard to reach, and Settings → WhatsApp shows this row to the manager.
+    const message = err instanceof Error ? err.message : String(err);
+    await db
+      .insert(whatsappMessages)
+      .values({ phone, direction: "out", kind: "error", body: `SEND FAILED: ${message}`.slice(0, 4000) })
+      .catch(() => {});
     log.error("whatsapp send failed", { phone: phone.slice(-4), err: String(err) });
   }
 }
@@ -1077,6 +1082,11 @@ export async function notifyWhatsAppOrderStatus(
     try {
       await sendMessage(wa.accessToken, wa.phoneNumberId, phone, { type: "text", body });
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await db
+        .insert(whatsappMessages)
+        .values({ phone, direction: "out", kind: "error", body: `SEND FAILED: ${message}`.slice(0, 4000) })
+        .catch(() => {});
       log.error("whatsapp status notify failed", { orderNo: order.orderNo, err: String(err) });
     }
   } catch (err) {

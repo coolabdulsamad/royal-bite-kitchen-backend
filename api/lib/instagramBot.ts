@@ -110,8 +110,13 @@ async function reply(db: Db, ig: InstagramSettings, igSid: string, msg: IgOutbou
   try {
     await sendMessage(ig.accessToken, ig.pageId, igSid, msg);
   } catch (err) {
-    // Never let a Meta outage break the conversation record — the log row
-    // above is already written, and the next inbound message re-syncs state.
+    // Persist the failure into the conversation log — deployment logs are
+    // hard to reach, and Settings → Instagram shows this row to the manager.
+    const message = err instanceof Error ? err.message : String(err);
+    await db
+      .insert(instagramMessages)
+      .values({ igSid, direction: "out", kind: "error", body: `SEND FAILED: ${message}`.slice(0, 4000) })
+      .catch(() => {});
     log.error("instagram send failed", { sid: igSid.slice(-4), err: String(err) });
   }
 }
@@ -1110,6 +1115,11 @@ export async function notifyInstagramOrderStatus(
     try {
       await sendMessage(ig.accessToken, ig.pageId, igSid, { text: body });
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await db
+        .insert(instagramMessages)
+        .values({ igSid, direction: "out", kind: "error", body: `SEND FAILED: ${message}`.slice(0, 4000) })
+        .catch(() => {});
       log.error("instagram status notify failed", { orderNo: order.orderNo, err: String(err) });
     }
   } catch (err) {
